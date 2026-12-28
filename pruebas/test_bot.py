@@ -146,7 +146,7 @@ def mundo(monkeypatch):
         {"id": 107, "title": "g", "group_of_questions": {"questions": [cruda(7, "binary"), cruda(8, "binary", status="closed")]}},
         {"id": 108, "title": "h", "notebook": {}},
     ]
-    estado = {"pronosticos": [], "comentarios": [], "modelos": [], "torneos": []}
+    estado = {"pronosticos": [], "comentarios": [], "modelos": [], "torneos": [], "paginas": []}
 
     def metaculus(self, metodo, url, timeout=None, **k):
         if url.endswith("/posts/"):
@@ -162,8 +162,8 @@ def mundo(monkeypatch):
 
     def gemini_get(self, url, **k):
         return Resp({"models": [{"name": f"models/{m}", "supportedGenerationMethods": ["generateContent"]} for m in
-                                ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite",
-                                 "gemini-2.5-flash-lite", "gemini-3.8-flash-image", "gemini-4-carbon"]]})
+                                ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3-flash-preview",
+                                 "gemini-3.5-flash-lite", "gemma-4-31b-it", "gemma-4-26b-a4b-it", "gemini-3.8-flash-image", "gemini-4-carbon"]]})
 
     def gemini_post(self, url, json=None, timeout=None):
         modelo, texto = re.search(r"models/([^:]+):", url).group(1), json["contents"][0]["parts"][0]["text"]
@@ -171,7 +171,12 @@ def mundo(monkeypatch):
         if modelo == "gemini-3.6-flash":
             return Resp({"error": "PerDay"}, 429)
         if "tools" in json:
-            salida = "El último dato es 42 (2026-12-26). SECRETO"
+            assert modelo.startswith("gemma")
+            return Resp({"candidates": [{"content": {"parts": [{"text": "El último dato es 42 (2026-12-26). SECRETO"}]},
+                                         "groundingMetadata": {"webSearchQueries": ["x"], "groundingChunks": [{"web": {"title": "ejemplo.org"}}]}}]})
+        if "Plan the research" in texto:
+            salida = ('{"news": ["precio de acme"], "fred": ["DGS10", "; rm -rf"], "tickers": ["ACME"], '
+                      '"treasury_auction": "4-Week", "wikipedia": ["Acme"]}')
         elif '"probability":' in texto:
             salida = '{"reasoning":"r","probability":0.7}'
         elif '"probabilities":' in texto:
@@ -185,10 +190,17 @@ def mundo(monkeypatch):
         return Resp({"candidates": [{"content": {"parts": [{"text": "pensando", "thought": True}, {"text": salida}]}}]})
 
     def suelto(url, **k):
+        estado["paginas"].append(url)
         if "stooq" in url:
             return Resp(texto="Date,Open,High,Low,Close,Volume\n" + "\n".join(f"2026-01-01,1,1,1,{50 + (i % 5)},1" for i in range(200)), tipo="text/csv")
         if "news.google" in url:
             return Resp(texto="<rss><channel><item><title>Titular</title><pubDate>Sat, 26 Dec 2026</pubDate></item></channel></rss>", tipo="text/xml")
+        if "fred.stlouisfed" in url:
+            return Resp(texto="observation_date,DGS10\n" + "\n".join(f"{bot.datetime(2026, 1, 1) + bot.timedelta(days=i):%Y-%m-%d},{4 + (i % 7) / 100}" for i in range(300)) + "\n2026-12-25,.\n", tipo="application/csv")
+        if "fiscaldata" in url:
+            return Resp({"data": [{"auction_date": "2026-12-23", "high_discnt_rate": "3.6"}, {"auction_date": "2026-12-30", "high_discnt_rate": "null"}]})
+        if "wikipedia" in url:
+            return Resp({"query": {"pages": {"1": {"extract": "Acme es una empresa."}}}})
         return Resp(texto="<html><script>x()</script><b>Dato: 42</b></html>", tipo="text/html")
 
     monkeypatch.setattr(bot.requests.Session, "request", metaculus)
@@ -216,6 +228,9 @@ def test_recorrido_completo(mundo, capsys):
     assert por_id[3]["continuous_cdf"][90] < 0.5 < por_id[3]["continuous_cdf"][125]
     assert len(mundo["comentarios"]) == 6 and all(c["is_private"] for c in mundo["comentarios"])
     assert "gemini-3.8-flash-image" not in mundo["modelos"] and mundo["modelos"].count("gemini-3.6-flash") == 1
+    assert not any("rm" in u for u in mundo["paginas"] if "fred" in u) and any("id=DGS10&" in u for u in mundo["paginas"])
+    comentario = next(c["text"] for c in mundo["comentarios"] if c["on_post"] == 101)
+    assert "US Treasury auction high rate 4-Week, latest values: 2026-12-23: 3.6." in comentario
     pantalla = capsys.readouterr().out
     assert "0.7" not in pantalla and "SECRETO" not in pantalla
 
@@ -224,7 +239,7 @@ def test_si_un_modelo_no_contesta_sigue_con_los_demas(mundo, monkeypatch, capsys
     normal, intentos = bot.requests.Session.post, []
 
     def lento(self, url, json=None, timeout=None):
-        if "gemini-4-hydrogen" in url or ("tools" in json and "gemini-2.5-flash-lite" in url):
+        if "gemini-4-hydrogen" in url or ("tools" in json and "gemma-4-31b-it" in url):
             intentos.append(url)
             raise bot.requests.exceptions.ReadTimeout("tarde")
         assert timeout[1] <= bot.SEG_LLAMADA
@@ -298,7 +313,42 @@ def test_el_motivo_no_filtra_el_proyecto():
 def test_diagnostico(mundo, capsys):
     assert bot.diagnostico() == 0
     pantalla = capsys.readouterr().out
-    assert "sin búsqueda, gemini-3.8-flash: bien" in pantalla and "gemini-3.6-flash: cuota agotada" in pantalla
+    assert "voto gemini-3.8-flash: bien" in pantalla and "voto gemini-3.6-flash: cuota agotada" in pantalla
+    assert "FRED: bien (300)" in pantalla and "acciones: bien (200)" in pantalla and "SECRETO" not in pantalla
+
+
+def test_sin_fuentes_no_se_usa_la_busqueda(mundo, monkeypatch, capsys):
+    normal = bot.requests.Session.post
+
+    def inventa(self, url, json=None, timeout=None):
+        if "tools" in json:
+            return Resp({"candidates": [{"content": {"parts": [{"text": "INVENTADO"}]}}]})
+        return normal(self, url, json=json, timeout=timeout)
+
+    monkeypatch.setattr(bot.requests.Session, "post", inventa)
+    assert bot.main() == 0
+    assert "contestó sin buscar" in capsys.readouterr().out
+    assert not any("INVENTADO" in c["text"] for c in mundo["comentarios"])
+
+
+def test_la_cuota_de_busqueda_no_quita_el_voto():
+    g = bot.Gemini.__new__(bot.Gemini)
+    g.disponibles, g.agotados = ["gemma-4-31b-it"], {"gemma-4-31b-it+web"}
+    assert g.elegir(bot.MODELOS_BUSQUEDA, 3, buscar=True) == [] and g.elegir([r"gemma-4-31b-it"], 1) == ["gemma-4-31b-it"]
+
+
+def test_resumen_de_serie():
+    dias = [bot.datetime(2026, 1, 1, tzinfo=bot.timezone.utc) + bot.timedelta(days=7 * i) for i in range(52)]
+    serie = [(f"{d:%Y-%m-%d}", 3.5 + 0.01 * (i % 2)) for i, d in enumerate(dias)]
+    t = bot.resumen_serie("X", serie, dias[-1] + bot.timedelta(days=15))
+    assert "Past change over 2 observations" in t and "50th percentile +0," in t
+    assert "Past change" not in bot.resumen_serie("X", serie[:10], dias[-1])
+
+
+def test_filtra_lo_que_propone_el_modelo():
+    assert bot.filtrar(["DGS10", "a b", None, "DGS10", 5, "X" * 99], r"[A-Z0-9_]{2,30}", 3) == ["DGS10"]
+    assert bot.filtrar("4-Week", r"\d{1,2}-(Day|Week|Year)", 1) == ["4-Week"]
+    assert bot.filtrar("", r".+", 1) == [] and bot.filtrar(None, r".+", 1) == []
 
 
 def test_sin_llaves_avisa(monkeypatch, capsys):

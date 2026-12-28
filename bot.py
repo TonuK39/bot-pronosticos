@@ -2,7 +2,7 @@
 
 Corre solo en GitHub Actions. En cada vuelta:
   1. pide las preguntas abiertas que todavía no ha contestado,
-  2. investiga cada una (búsqueda con Gemini, noticias, página fuente y precios),
+  2. investiga cada una (búsqueda web, titulares, página fuente, series oficiales y precios),
   3. pide un pronóstico a varios modelos y los combina,
   4. envía UN solo pronóstico por pregunta y su comentario privado.
 
@@ -24,8 +24,9 @@ import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -35,13 +36,16 @@ TORNEOS = [t.strip() for t in (os.getenv("TORNEOS") or "minibench,spring-futuree
 MAX_PREGUNTAS = int(os.getenv("MAX_PREGUNTAS") or "10")
 MINUTOS = float(os.getenv("MINUTOS") or "22")
 
-# Orden de preferencia. Solo se usan los que la llave tenga disponibles.
+# Orden de preferencia. Solo se usan los que la llave tenga disponibles; si uno está saturado, entra el que sigue.
 MODELOS_PRONOSTICO = [
-    r"gemini-4(\.\d+)?-hydrogen", r"gemini-3\.8-flash", r"gemini-3\.6-flash",
-    r"gemini-3\.5-flash-lite", r"gemini-3\.1-flash-lite", r"gemini-2\.5-flash-lite",
+    r"gemini-4(\.\d+)?-helium", r"gemini-4(\.\d+)?-hydrogen", r"gemini-3\.8-flash", r"gemini-3\.7-flash",
+    r"gemini-3\.6-flash", r"gemini-3\.5-flash", r"gemini-3-flash", r"gemini-3\.5-flash-lite",
+    r"gemini-3\.1-flash-lite", r"gemma-4-31b-it",
 ]
-MODELOS_BUSQUEDA = [r"gemini-2\.5-flash-lite", r"gemini-2\.5-flash", r"gemini-3\.5-flash-lite"]
-MIEMBROS = 3          # modelos distintos por pregunta
+MODELOS_BUSQUEDA = [r"gemma-4-31b-it", r"gemma-4-26b-a4b-it"]   # los que pueden buscar en la web sin pagar
+MODELOS_PLAN = [r"gemini-3\.5-flash-lite", r"gemini-3\.1-flash-lite", r"gemini-3-flash"]
+TANDA = 6             # modelos a los que se les pregunta al mismo tiempo
+MIEMBROS = 3          # con menos votos que estos se llama a otra tanda
 PAUSA_MODELO = 13.0   # la capa gratuita permite unas 5 peticiones por minuto y modelo
 
 # Topes en segundos: si Gemini o una página no contestan, se sigue con lo que haya.
@@ -179,7 +183,7 @@ class Gemini:
             if not pagina:
                 return nombres
 
-    def elegir(self, patrones: list[str], cuantos: int) -> list[str]:
+    def elegir(self, patrones: list[str], cuantos: int, buscar: bool = False) -> list[str]:
         """Los primeros modelos vigentes, uno por patrón, sin repetir ni usar los agotados."""
         elegidos: list[str] = []
         for p in patrones:
@@ -187,7 +191,7 @@ class Gemini:
             variante = re.compile(p + r"(-preview.*|-\d{3})?$")
             candidatos = [m for m in self.disponibles if exacto.match(m)] or [m for m in self.disponibles if variante.match(m)]
             for m in candidatos[:1]:
-                if m not in self.agotados and m not in elegidos:
+                if m not in self.agotados and not (buscar and m + "+web" in self.agotados) and m not in elegidos:
                     elegidos.append(m)
             if len(elegidos) >= cuantos:
                 break
@@ -206,6 +210,7 @@ class Gemini:
             cuerpo["tools"] = [{"google_search": {}}]
         elif como_json:
             cuerpo["generationConfig"]["responseMimeType"] = "application/json"
+        cuenta = modelo + "+web" if buscar else modelo   # una cuota de búsqueda agotada no impide votar
         for intento in range(2):
             espera = max(0.0, PAUSA_MODELO - (time.time() - self.ultima.get(modelo, 0)))
             queda = self.tope - time.time() - espera
@@ -216,27 +221,34 @@ class Gemini:
             try:
                 r = self.s.post(f"{GEMINI}/models/{modelo}:generateContent", json=cuerpo, timeout=(15, min(SEG_LLAMADA, queda)))
             except requests.RequestException as e:
-                self._tropezar(modelo)
+                self._tropezar(cuenta)
                 raise RuntimeError(f"no contestó ({type(e).__name__})") from None
             if r.status_code == 429:
-                if intento == 0 and "PerDay" not in r.text and self.tope - time.time() > 60:
+                if intento == 0 and "PerMinute" in r.text and "PerDay" not in r.text and self.tope - time.time() > 60:
                     time.sleep(35)
                     continue
-                self.agotados.add(modelo)
+                self.agotados.add(cuenta)
                 raise RuntimeError(f"cuota agotada {motivo(r)}".strip())
             if r.status_code in (500, 502, 503, 504):
-                self._tropezar(modelo)
-                if modelo in self.agotados or intento:
+                self._tropezar(cuenta)
+                if cuenta in self.agotados or intento:
                     raise RuntimeError(f"HTTP {r.status_code}, modelo saturado")
                 time.sleep(6)
                 continue
             if not r.ok:
                 if r.status_code in (400, 403, 404):
-                    self.agotados.add(modelo)
+                    self.agotados.add(cuenta)
                 raise RuntimeError(f"HTTP {r.status_code} {motivo(r)}".strip())
-            partes = ((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+            respuesta = (r.json().get("candidates") or [{}])[0]
+            partes = (respuesta.get("content") or {}).get("parts") or []
             salida = "".join(p.get("text", "") for p in partes if not p.get("thought"))
             if salida.strip():
+                if buscar:
+                    base = respuesta.get("groundingMetadata") or {}
+                    if not base.get("webSearchQueries") and not base.get("groundingChunks"):
+                        raise RuntimeError("contestó sin buscar")   # sin fuentes puede ser inventado: no se usa
+                    sitios = {(c.get("web") or {}).get("title") for c in base.get("groundingChunks") or []}
+                    salida += "\nSources searched: " + ", ".join(sorted(x for x in sitios if x)[:12])
                 return salida
         raise RuntimeError("sin respuesta")
 
@@ -315,17 +327,65 @@ def pagina_fuente(q: dict) -> str:
     return "\n\n".join(salida)
 
 
+Serie = list[tuple[str, float]]   # (fecha, valor), de lo más viejo a lo más nuevo
+
+
+def cotizaciones(clave: str) -> Serie:
+    """Cierres diarios de una acción de EE. UU."""
+    texto, _ = bajar(f"https://stooq.com/q/d/l/?s={urllib.parse.quote(clave.lower().replace('.', '-'))}.us&i=d")
+    return [(f["Date"], float(f["Close"])) for f in list(csv.DictReader(io.StringIO(texto)))[-520:] if f.get("Close")]
+
+
+def fred(ident: str) -> Serie:
+    """Serie económica de la Reserva Federal de San Luis."""
+    desde = datetime.now(timezone.utc) - timedelta(days=1100)
+    texto, _ = bajar(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={ident}&cosd={desde:%Y-%m-%d}")
+    return [(f[0], float(f[1])) for f in csv.reader(io.StringIO(texto))
+            if len(f) == 2 and re.fullmatch(r"\d{4}-\d\d-\d\d", f[0]) and re.fullmatch(r"-?\d+(\.\d+)?", f[1])]
+
+
+def subastas(plazo: str) -> Serie:
+    """Tasa máxima de las últimas subastas del Tesoro de EE. UU. (API oficial)."""
+    letra = not plazo.endswith("Year")
+    url = "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/accounting/od/auctions_query?" + urllib.parse.urlencode({
+        "filter": f"{'security_term' if letra else 'original_security_term'}:eq:{plazo}", "sort": "-auction_date", "page[size]": 120})
+    salida = []
+    for f in json.loads(bajar(url, tope=4_000_000)[0]).get("data", []):
+        tasa = f.get("high_discnt_rate") if letra else f.get("high_yield")
+        if tasa in (None, "", "null") or "Yes" in (f.get("inflation_index_security"), f.get("floating_rate")):
+            continue
+        salida.append((f["auction_date"], float(tasa)))
+    return sorted(salida)
+
+
+def wikipedia(titulo: str) -> str:
+    url = "https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode({
+        "action": "query", "prop": "extracts", "explaintext": 1, "redirects": 1, "format": "json", "titles": titulo})
+    pagina = next(iter(json.loads(bajar(url)[0])["query"]["pages"].values()))
+    return (pagina.get("extract") or "")[:3500]
+
+
 def precios(q: dict) -> list[float]:
-    """Cierres diarios de una acción de EE. UU. si la pregunta trae su clave, p. ej. (NASDAQ: PRAX)."""
+    """Cierres si la pregunta trae la clave de una acción de EE. UU., p. ej. (NASDAQ: PRAX)."""
     m = re.search(r"\((?:NASDAQ|NYSE|NYSEARCA|NYSE ?American|AMEX|CBOE)[^:)]*:\s*([A-Z][A-Z.\-]{0,6})\)", q["titulo"] + " " + q["descripcion"])
-    if not m:
-        return []
-    clave = m.group(1).lower().replace(".", "-")
-    try:
-        filas = list(csv.DictReader(io.StringIO(bajar(f"https://stooq.com/q/d/l/?s={clave}.us&i=d")[0])))
-        return [float(f["Close"]) for f in filas[-260:] if f.get("Close")]
-    except Exception:
-        return []
+    return [v for _, v in cotizaciones(m.group(1))[-260:]] if m else []
+
+
+def resumen_serie(nombre: str, serie: Serie, resuelve: datetime | None) -> str:
+    """Últimos datos y cuánto suele moverse la serie en el plazo que falta, para calibrar los percentiles."""
+    texto = f"Data series {nombre}, latest values: " + ", ".join(f"{f}: {v:g}" for f, v in serie[-12:]) + "."
+    dias = [d for d in (fecha(f) for f, _ in serie[-60:]) if d]
+    if resuelve is None or len(serie) < 40 or len(dias) < 10:
+        return texto
+    huecos = sorted((b - a).days for a, b in zip(dias, dias[1:]))
+    hueco = max(1, huecos[len(huecos) // 2])
+    pasos = max(1, round(max(1, (resuelve - dias[-1]).days) / hueco * (5 / 7 if hueco == 1 else 1)))
+    recientes = [v for _, v in serie[-300:]]
+    cambios = sorted(b - a for a, b in zip(recientes, recientes[pasos:]))
+    if len(cambios) < 20:
+        return texto
+    cuantiles = ", ".join(f"{int(p * 100)}th percentile {cambios[int(p * (len(cambios) - 1))]:+.4g}" for p in (0.05, 0.25, 0.5, 0.75, 0.95))
+    return f"{texto} Past change over {pasos} observations, about the time left until resolution: {cuantiles} (n={len(cambios)})."
 
 
 def dias_habiles(desde: datetime, hasta: datetime) -> int:
@@ -356,38 +416,97 @@ def percentiles_de_precio(serie: list[float], dias: int) -> dict[float, float]:
     return {p: serie[-1] * math.exp(k * s) for p, k in z.items()}
 
 
+ENFOQUES = [
+    "Report the most recent value or status of what is being asked, with its date, and the last several comparable values. Then list scheduled events before resolution.",
+    "Give the historical base rate for this kind of event or change over a similar time window, and the strongest evidence for and against each outcome.",
+]
+
+
+def filtrar(valores, patron: str, cuantos: int) -> list[str]:
+    """Solo lo que tiene la forma esperada: lo que contesta un modelo no se mete crudo en una dirección."""
+    lista = valores if isinstance(valores, list) else [valores]
+    return [v for v in dict.fromkeys(str(x).strip() for x in lista if x) if re.fullmatch(patron, v)][:cuantos]
+
+
+def planear(g: Gemini, q: dict) -> dict[str, list[str]]:
+    """Un modelo ligero decide qué buscar y qué series oficiales traen el dato."""
+    texto = (
+        f"Today is {datetime.now(timezone.utc):%Y-%m-%d}. Plan the research for a forecasting question. Return JSON with these keys and nothing else:\n"
+        '"news": up to 3 short news queries of 3-7 words;\n'
+        '"fred": up to 3 FRED series IDs holding the exact or closest statistic, only if you are sure they exist (e.g. "DGS10");\n'
+        '"tickers": up to 2 US stock or ETF symbols if a market price matters (e.g. "AAPL", "SPY");\n'
+        '"treasury_auction": the term if the question is about a US Treasury auction (e.g. "4-Week", "10-Year"), else "";\n'
+        '"wikipedia": up to 2 exact English Wikipedia article titles with useful history or schedules.\n'
+        f"Use empty lists when nothing fits.\n\nQUESTION: {q['titulo']}\n\nRESOLUTION CRITERIA: {q['criterios'][:2000]}\n\n{q['descripcion'][:1000]}")
+    for modelo in g.elegir(MODELOS_PLAN, 3):
+        try:
+            d = json.loads(re.search(r"\{.*\}", g.generar(modelo, texto, como_json=True), re.S).group(0))
+            return {"noticias": filtrar(d.get("news"), r"[^\n]{3,90}", 3), "fred": filtrar(d.get("fred"), r"[A-Z0-9_]{2,30}", 3),
+                    "acciones": filtrar(d.get("tickers"), r"[A-Z]{1,5}(\.[A-Z])?", 2),
+                    "subasta": filtrar(d.get("treasury_auction"), r"\d{1,2}-(Day|Week|Year)", 1),
+                    "wikipedia": filtrar(d.get("wikipedia"), r"[^\n|#<>\[\]{}]{2,90}", 2)}
+        except (RuntimeError, ValueError, AttributeError):
+            continue
+    return {}
+
+
+def buscar_en_web(g: Gemini, q: dict, enfoque: str, turno: int) -> str:
+    modelos = g.elegir(MODELOS_BUSQUEDA, 3, buscar=True)
+    for modelo in modelos[turno:] + modelos[:turno]:   # cada enfoque empieza con un modelo distinto
+        inicio = time.time()
+        try:
+            texto = g.generar(modelo, (
+                f"Today is {datetime.now(timezone.utc):%Y-%m-%d}. Search the web to help forecast this question. {enfoque} "
+                "Give exact numbers and dates with their source. Do not give a probability. Say clearly what you could not find.\n\n"
+                f"QUESTION: {q['titulo']}\n\nRESOLUTION CRITERIA: {q['criterios'][:2500]}\n\n{q['letra_chica'][:1200]}"), buscar=True)
+            aviso(f"  búsqueda con {modelo}: bien, {time.time() - inicio:.0f} s")
+            return texto[:7000]
+        except RuntimeError as e:
+            aviso(f"  búsqueda con {modelo}: {e}, {time.time() - inicio:.0f} s")
+    return ""
+
+
 def investigar(g: Gemini, q: dict) -> tuple[str, list[float]]:
-    hoy = datetime.now(timezone.utc)
-    partes = []
-    g.tope = time.time() + SEG_INVESTIGAR
-    for enfoque in (
-        "Report the most recent value or status of what is being asked, with its date, and the last several comparable values. Then list scheduled events before resolution.",
-        "Give the historical base rate for this kind of event or change over a similar time window, and the strongest evidence for and against each outcome.",
-    ):
-        for modelo in g.elegir(MODELOS_BUSQUEDA, 3):
-            inicio = time.time()
-            try:
-                partes.append(g.generar(modelo, (
-                    f"Today is {hoy:%Y-%m-%d}. Search the web to help forecast this question. {enfoque} "
-                    "Give exact numbers and dates with their source. Do not give a probability. Say clearly what you could not find.\n\n"
-                    f"QUESTION: {q['titulo']}\n\nRESOLUTION CRITERIA: {q['criterios'][:2500]}\n\n{q['letra_chica'][:1200]}"), buscar=True)[:6000])
-                aviso(f"  búsqueda con {modelo}: {time.time() - inicio:.0f} s")
-                break
-            except RuntimeError as e:
-                aviso(f"  búsqueda con {modelo}: {e}, {time.time() - inicio:.0f} s")
     inicio = time.time()
-    titulares = noticias(re.sub(r"[^\w\s%$.-]", " ", q["titulo"]))
-    if titulares:
-        partes.append("Recent headlines:\n" + titulares)
-    fuente = pagina_fuente(q)
-    if fuente:
-        partes.append("Text of the resolution source (may be partial):\n" + fuente)
-    serie = precios(q)
-    if len(serie) > 40:
-        partes.append(f"Last 15 daily closes: {', '.join(f'{x:.2f}' for x in serie[-15:])}")
-    aviso(f"  titulares: {titulares.count(chr(10)) + 1 if titulares else 0}, página fuente: {len(fuente)} letras, "
-          f"precios: {len(serie)}, {time.time() - inicio:.0f} s")
-    return "\n\n---\n\n".join(partes), serie
+    g.tope = inicio + SEG_INVESTIGAR
+    plan, resuelve = planear(g, q), fecha(q["resuelve"])
+
+    def serie_de(nombre, leer, clave):
+        serie = leer(clave)
+        return resumen_serie(f"{nombre} {clave}", serie, resuelve) if serie else ""
+
+    titulo = re.sub(r"[^\w\s%$.-]", " ", q["titulo"])
+    tareas = [("web", buscar_en_web, (g, q, e, i)) for i, e in enumerate(ENFOQUES)]
+    tareas += [("subasta", serie_de, ("US Treasury auction high rate", subastas, c)) for c in plan.get("subasta", [])]
+    tareas += [("fred", serie_de, ("FRED", fred, c)) for c in plan.get("fred", [])]
+    tareas += [("acción", serie_de, ("daily close", cotizaciones, c)) for c in plan.get("acciones", [])]
+    tareas += [("titulares", noticias, (c, 8)) for c in [titulo] + plan.get("noticias", [])]
+    tareas += [("fuente", pagina_fuente, (q,))]
+    tareas += [("wikipedia", wikipedia, (c,)) for c in plan.get("wikipedia", [])]
+
+    def hacer(tarea):
+        try:
+            return tarea[1](*tarea[2])
+        except Exception:   # una fuente caída no debe frenar a las demás
+            return ""
+
+    with ThreadPoolExecutor(12) as grupo:
+        hallado = [(t[0], r) for t, r in zip(tareas, grupo.map(hacer, tareas)) if r]
+    juntar = lambda *nombres: [r for n, r in hallado if n in nombres]
+    partes = juntar("subasta", "fred", "acción") + juntar("web")
+    lineas = list(dict.fromkeys(l for r in juntar("titulares") for l in r.splitlines()))
+    if lineas:
+        partes.append("Recent headlines:\n" + "\n".join(lineas[:24]))
+    partes += ["Text of the resolution source (may be partial):\n" + r for r in juntar("fuente")]
+    partes += ["Background from Wikipedia:\n" + r for r in juntar("wikipedia")]
+    try:
+        cierres = precios(q)
+    except Exception:
+        cierres = []
+    cuenta = Counter(n for n, _ in hallado)
+    aviso(f"  investigación: {', '.join(f'{n} {c}' for n, c in cuenta.items()) or 'nada'}"
+          f"{f', cierres {len(cierres)}' if cierres else ''}, {time.time() - inicio:.0f} s")
+    return "\n\n---\n\n".join(partes), cierres
 
 
 # ---------------------------------------------------------------- Pronóstico
@@ -581,26 +700,36 @@ def combinar(q: dict, votos: list[dict], extra: list[float] | None = None) -> di
     return {"continuous_cdf": estandarizar(q, media)}
 
 
+def votar(g: Gemini, q: dict, investigacion: str) -> list[dict]:
+    """Pregunta a varios modelos a la vez; si contestan menos de los necesarios, llama a otra tanda."""
+    g.tope = time.time() + SEG_VOTAR
+    votos, modelos = [], g.elegir(MODELOS_PRONOSTICO, len(MODELOS_PRONOSTICO))
+
+    def pedir(i: int) -> dict | None:
+        modelo, inicio = modelos[i], time.time()
+        try:
+            voto = {**pedir_pronostico(g, modelo, q, investigacion, LENTES[i % len(LENTES)]), "modelo": modelo}
+            razon = "bien"
+        except RuntimeError as e:
+            voto, razon = None, str(e)
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            voto, razon = None, f"respuesta inservible ({type(e).__name__})"
+        aviso(f"  voto de {modelo}: {razon}, {time.time() - inicio:.0f} s")
+        return voto
+
+    for i in range(0, len(modelos), TANDA):
+        if len(votos) >= MIEMBROS or g.tope - time.time() < 20:
+            break
+        with ThreadPoolExecutor(TANDA) as grupo:
+            votos += [v for v in grupo.map(pedir, range(i, min(i + TANDA, len(modelos)))) if v]
+    return votos
+
+
 def resolver(g: Gemini, q: dict) -> tuple[dict, str]:
     investigacion, serie = investigar(g, q)
-    votos, usados = [], []
-    g.tope = time.time() + SEG_VOTAR
-    for _ in range(MIEMBROS * 2):
-        if len(votos) >= MIEMBROS:
-            break
-        libres = [m for m in g.elegir(MODELOS_PRONOSTICO, 6) if m not in usados] or g.elegir(MODELOS_PRONOSTICO, 6)
-        if not libres:
-            break
-        modelo, inicio = libres[0], time.time()
-        usados.append(modelo)
-        try:
-            votos.append({**pedir_pronostico(g, modelo, q, investigacion, LENTES[len(votos) % len(LENTES)]), "modelo": modelo})
-            aviso(f"  voto de {modelo}: {time.time() - inicio:.0f} s")
-        except (RuntimeError, ValueError, KeyError, TypeError) as e:
-            razon = str(e) if isinstance(e, RuntimeError) else f"respuesta inservible ({type(e).__name__})"
-            aviso(f"  voto de {modelo}: {razon}, {time.time() - inicio:.0f} s")
+    votos = votar(g, q, investigacion)
     extra = None
-    if q["tipo"] == "numeric" and len(serie) > 40 and re.search(r"\b(clos|price|settle)", q["titulo"], re.I):
+    if q["tipo"] == "numeric" and len(serie) > 40 and re.search(r"\b(clos|price|settle)", q["titulo"], re.I) and -0.1 < lugar(q, serie[-1]) < 1.1:
         fin = fecha(q["resuelve"]) or datetime.now(timezone.utc)
         extra = cdf_de_percentiles(q, percentiles_de_precio(serie, dias_habiles(datetime.now(timezone.utc), fin)))
     if not votos and extra is None:
@@ -662,29 +791,32 @@ def main() -> int:
 
 
 def diagnostico() -> int:
-    """Prueba cada modelo de texto con una petición mínima. Solo imprime nombres, tiempos y motivos de error."""
-    from concurrent.futures import ThreadPoolExecutor
+    """Prueba los modelos y las fuentes que usa el bot. Solo imprime nombres, tiempos, cuentas y motivos de error."""
     g = Gemini(os.environ["GEMINI_API_KEY"])
-    fuera = r"tts|image|embed|live|audio|banana|omni|lyria|robotics|computer|transcribe|antigravity|deep-research|customtools|latest"
-    modelos = [m for m in g.disponibles if not re.search(fuera, m)]
-    aviso(f"{len(modelos)} modelos de texto: " + ", ".join(modelos))
+    g.tope = time.time() + 240
+
+    def modelo(caso):
+        nombre, buscar = caso
+        texto = "What was the high rate at the latest 4-week US Treasury bill auction?" if buscar else 'Return JSON: {"probability": 0.5}'
+        return len(g.generar(nombre, texto, buscar=buscar, como_json=not buscar))
+
+    casos = [("búsqueda " + m, modelo, (m, True)) for m in g.elegir(MODELOS_BUSQUEDA, 9)]
+    casos += [("voto " + m, modelo, (m, False)) for m in g.elegir(MODELOS_PRONOSTICO, 20)]
+    casos += [("FRED", lambda c: len(fred(c)), "DGS10"), ("subastas del Tesoro", lambda c: len(subastas(c)), "4-Week"),
+              ("notas del Tesoro", lambda c: len(subastas(c)), "10-Year"), ("acciones", lambda c: len(cotizaciones(c)), "AAPL"),
+              ("titulares", lambda c: len(noticias(c).splitlines()), "Treasury bill auction"), ("Wikipedia", lambda c: len(wikipedia(c)), "United States Treasury security")]
 
     def probar(caso):
-        modelo, buscar = caso
-        propio = Gemini.__new__(Gemini)  # cada prueba lleva su propia cuenta de tropiezos
-        propio.s, propio.agotados, propio.tropiezos, propio.ultima, propio.tope = g.s, set(), Counter({modelo: 1}), {}, time.time() + 100
         inicio = time.time()
-        texto = "What is today's date? Answer in one line." if buscar else 'Return JSON: {"probability": 0.5}'
         try:
-            propio.generar(modelo, texto, buscar=buscar, como_json=not buscar)
-            return f"{'con' if buscar else 'sin'} búsqueda, {modelo}: bien, {time.time() - inicio:.0f} s"
-        except RuntimeError as e:
-            return f"{'con' if buscar else 'sin'} búsqueda, {modelo}: {e}, {time.time() - inicio:.0f} s"
+            resultado = f"bien ({caso[1](caso[2])})"
+        except Exception as e:
+            resultado = str(e) if isinstance(e, RuntimeError) else type(e).__name__
+        return f"{caso[0]}: {resultado}, {time.time() - inicio:.0f} s"
 
-    for buscar in (False, True):
-        with ThreadPoolExecutor(6) as grupo:
-            for linea in grupo.map(probar, [(m, buscar) for m in modelos]):
-                aviso(linea)
+    with ThreadPoolExecutor(20) as grupo:
+        for linea in grupo.map(probar, casos):
+            aviso(linea)
     return 0
 
 
