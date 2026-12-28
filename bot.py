@@ -491,6 +491,25 @@ def planear(g: Gemini, q: dict) -> dict[str, list[str]]:
     return {}
 
 
+def tavily(consultas: list[str]) -> str:
+    """Búsqueda web con Tavily (opcional): 1,000 consultas gratis al mes con la llave TAVILY_API_KEY."""
+    llave, salida, vistas = os.getenv("TAVILY_API_KEY"), [], set()
+    if not llave:
+        return ""
+    for i, consulta in enumerate(consultas[:3]):
+        r = requests.post("https://api.tavily.com/search", timeout=(10, 40), headers={"Authorization": f"Bearer {llave}"}, json={
+            "query": consulta[:380], "search_depth": "basic", "topic": "general" if i == 0 else "news", "max_results": 6, "include_answer": False})
+        if not r.ok:
+            aviso(f"  Tavily: HTTP {r.status_code}")
+            break
+        for x in r.json().get("results", []):
+            if x.get("url") in vistas:
+                continue
+            vistas.add(x.get("url"))
+            salida.append(f"[{urllib.parse.urlparse(x.get('url') or '').netloc}, {str(x.get('published_date') or 'no date')[:16]}] {x.get('title')}\n{str(x.get('content'))[:900]}")
+    return "\n\n".join(salida)[:12000]
+
+
 def buscar_en_web(g: Gemini, q: dict, enfoque: str, turno: int) -> str:
     """Búsqueda web con fuentes. Los modelos gratuitos se saturan a ratos: se alternan hasta que uno conteste o se acabe el tiempo."""
     texto = (f"Today is {datetime.now(timezone.utc):%Y-%m-%d}. Search the web to help forecast this question. {enfoque} "
@@ -515,7 +534,7 @@ def buscar_en_web(g: Gemini, q: dict, enfoque: str, turno: int) -> str:
 def investigar(g: Gemini, q: dict) -> tuple[str, bool]:
     """Devuelve lo hallado y si hubo búsqueda web."""
     inicio = time.time()
-    g.tope = inicio + SEG_INVESTIGAR
+    g.tope = inicio + (SEG_INVESTIGAR if not os.getenv("TAVILY_API_KEY") else SEG_INVESTIGAR * 0.45)
     plan, resuelve = planear(g, q), fecha(q["resuelve"])
 
     def serie_de(nombre, leer, clave):
@@ -524,7 +543,8 @@ def investigar(g: Gemini, q: dict) -> tuple[str, bool]:
 
     titulo = re.sub(r"[^\w\s%$.-]", " ", q["titulo"])
     consultas = plan.get("noticias", [])
-    tareas = [("web", buscar_en_web, (g, q, e, i)) for i, e in enumerate(ENFOQUES)]
+    tareas = [("tavily", tavily, ([q["titulo"]] + consultas,))]
+    tareas += [("web", buscar_en_web, (g, q, e, i)) for i, e in enumerate(ENFOQUES)]
     tareas += [("subasta", serie_de, ("US Treasury auction high rate", subastas, c)) for c in plan.get("subasta", [])]
     tareas += [("fred", serie_de, ("FRED", fred, c)) for c in plan.get("fred", [])]
     tareas += [("artículos", articulos, (consultas or [titulo],))]
@@ -541,14 +561,14 @@ def investigar(g: Gemini, q: dict) -> tuple[str, bool]:
     with ThreadPoolExecutor(12) as grupo:
         hallado = [(t[0], r) for t, r in zip(tareas, grupo.map(hacer, tareas)) if r]
     juntar = lambda *nombres: [r for n, r in hallado if n in nombres]
-    partes = juntar("subasta", "fred") + juntar("web")
+    partes = juntar("subasta", "fred") + ["Web search results:\n" + r for r in juntar("tavily")] + juntar("web")
     partes += ["Text of the resolution source (may be partial):\n" + r for r in juntar("fuente")]
     partes += ["Recent news articles:\n" + r for r in juntar("artículos")]
     partes += ["Recent world events (Wikipedia):\n" + r for r in juntar("sucesos")]
     partes += ["Background from Wikipedia:\n" + r for r in juntar("wikipedia")]
     cuenta = Counter(n for n, _ in hallado)
     aviso(f"  investigación: {', '.join(f'{n} {c}' for n, c in cuenta.items()) or 'nada'}, {time.time() - inicio:.0f} s")
-    return "\n\n---\n\n".join(partes), bool(cuenta["web"])
+    return "\n\n---\n\n".join(partes), bool(cuenta["web"] or cuenta["tavily"])
 
 
 # ---------------------------------------------------------------- Pronóstico
@@ -878,6 +898,7 @@ def diagnostico() -> int:
         casos += [("voto " + m, modelo, (m, False)) for m in g.elegir(MODELOS_PRONOSTICO, 20)]
     casos += [("FRED", lambda c: len(fred(c)), "DGS10"), ("subastas del Tesoro", lambda c: len(subastas(c)), "4-Week"),
               ("notas del Tesoro", lambda c: len(subastas(c)), "10-Year"), ("artículos", lambda c: len(articulos(c)), ["Federal Reserve interest rates decision", "Treasury bill auction results"]),
+              ("Tavily", lambda c: len(tavily(c)), ["Federal Reserve interest rate decision", "Treasury yields this week"]),
               ("sucesos", lambda c: len(sucesos(c).splitlines()), ["Trump tariffs Supreme Court election president"]), ("Wikipedia", lambda c: len(wikipedia(c)), "United States Treasury security")]
 
     def probar(caso):

@@ -313,6 +313,25 @@ def test_espera_si_no_hay_busqueda_y_queda_tiempo(mundo, monkeypatch, capsys):
     assert "queda para la siguiente vuelta" in capsys.readouterr().out
 
 
+def test_tavily_es_opcional(mundo, monkeypatch, capsys):
+    llamadas = []
+
+    def publicar(url, **k):
+        llamadas.append((url, k["headers"]["Authorization"], k["json"]["query"]))
+        return Resp({"results": [{"url": "https://medio.org/a", "title": "Nota", "content": "DATO-TAVILY", "published_date": "2026-12-27"}]})
+
+    monkeypatch.setattr(bot.requests, "post", publicar)
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    assert bot.tavily(["x"]) == "" and llamadas == []
+    monkeypatch.setenv("TAVILY_API_KEY", "clave-secreta")
+    assert bot.main() == 0 and len(mundo["pronosticos"]) == 6
+    assert "DATO-TAVILY" in mundo["comentarios"][0]["text"] and len(llamadas) == 12
+    pantalla = capsys.readouterr().out
+    assert "clave-secreta" not in pantalla and "DATO-TAVILY" not in pantalla
+    monkeypatch.setattr(bot.requests, "post", lambda url, **k: Resp({}, 432))
+    assert bot.tavily(["x", "y"]) == "" and "Tavily: HTTP 432" in capsys.readouterr().out
+
+
 def test_articulos_uno_por_medio(mundo):
     t = bot.articulos(["precio de acme", "otra consulta", "tercera"])
     assert t.count("La nota completa") >= 3 and [t.count(f"[medio{i}.org") for i in range(3)] == [1, 1, 1] and "Menú" not in t and "corto" not in t

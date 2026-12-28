@@ -23,6 +23,7 @@ Van en **Settings → Secrets and variables → Actions**, nunca en el código:
 |---|---|
 | `METACULUS_TOKEN` | Metaculus → Settings → My Forecasting Bots → clave del bot |
 | `GEMINI_API_KEY` | Google AI Studio, en un proyecto propio: el límite gratis se cuenta por proyecto |
+| `TAVILY_API_KEY` | Opcional. [tavily.com](https://www.tavily.com), plan gratis de 1,000 consultas al mes: búsqueda web cuando la de Google está saturada |
 
 ## Probar
 
