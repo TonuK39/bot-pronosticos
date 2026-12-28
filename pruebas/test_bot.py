@@ -281,7 +281,7 @@ def test_sin_tiempo_no_llama():
 
 def test_paginas_mal_cerradas_no_atoran():
     inicio = bot.time.time()
-    assert bot.limpiar_html("<p>Hola</p><script>x()</script><svg><b>no</b></svg> fin &amp; ya") == "Hola fin & ya"
+    assert bot.limpiar_html("<nav>Menú</nav><p>Hola</p><script>x()</script><svg><b>no</b></svg> fin &amp; ya") == "Hola fin & ya"
     bot.limpiar_html("<svg " * 200_000)
     bot.limpiar_html("<script>a</script>" * 60_000)
     bot.limpiar_html("<" * 1_000_000)
@@ -291,6 +291,12 @@ def test_paginas_mal_cerradas_no_atoran():
 def test_articulos_uno_por_medio(mundo):
     t = bot.articulos(["precio de acme", "otra consulta", "tercera"])
     assert t.count("La nota completa") >= 3 and [t.count(f"[medio{i}.org") for i in range(3)] == [1, 1, 1] and "Menú" not in t and "corto" not in t
+
+
+def test_la_fuente_de_wikipedia_se_lee_por_su_api(mundo):
+    q = pregunta(criterios="Según https://en.wikipedia.org/wiki/Acme_Corp y https://ejemplo.org/x.")
+    t = bot.pagina_fuente(q)
+    assert "Acme es una empresa." in t and "Dato: 42" in t and any("titles=Acme_Corp" in u for u in mundo["paginas"])
 
 
 def test_descargas_con_tope(monkeypatch):

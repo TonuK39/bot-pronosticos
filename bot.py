@@ -282,7 +282,7 @@ def limpiar_html(texto: str) -> str:
     """Quita marcas en una sola pasada (sin expresiones que se atoren con páginas mal cerradas)."""
     partes, i = [], 0
     for _ in range(20000):
-        m = re.compile(r"<(script|style|noscript|svg)\b", re.I).search(texto, i)
+        m = re.compile(r"<(script|style|noscript|svg|nav|footer|aside|button|select|template)\b", re.I).search(texto, i)
         if not m:
             partes.append(texto[i:])
             break
@@ -328,12 +328,18 @@ def articulos(consultas: list[str], cuantos: int = 4) -> str:
     for i, consulta in enumerate(consultas[:2]):
         if i:
             time.sleep(6)
-        limpia = " ".join(re.findall(r"[\w$%.-]{2,}", consulta)[:7])
+        # GDELT exige que aparezcan todas las palabras: con más de cuatro casi nunca halla nada
+        limpia = " ".join(re.findall(r"[A-Za-z0-9]{3,}", consulta)[:4])
         url = "https://api.gdeltproject.org/api/v2/doc/doc?" + urllib.parse.urlencode({
-            "query": f"{limpia} sourcelang:english", "mode": "artlist", "maxrecords": 12, "format": "json", "timespan": "3w", "sort": "hybridrel"})
+            "query": f"{limpia} sourcelang:english", "mode": "artlist", "maxrecords": 15, "format": "json", "timespan": "3w", "sort": "hybridrel"})
         try:
-            notas = json.loads(bajar(url, segundos=40, espera=35)[0]).get("articles", [])
-        except (requests.RequestException, ValueError):
+            texto, _ = bajar(url, segundos=45, espera=40)
+            notas = json.loads(texto, strict=False).get("articles", [])
+        except requests.RequestException as e:
+            aviso(f"  GDELT: {type(e).__name__}")
+            continue
+        except ValueError:
+            aviso(f"  GDELT: {re.sub(r'[^A-Za-z ,.]', ' ', texto)[:70]!r}")
             continue
         for n in notas:
             if len(salida) >= cuantos:
@@ -361,12 +367,13 @@ def pagina_fuente(q: dict) -> str:
         if u in vistos or "metaculus.com" in u or len(vistos) >= 3:
             continue
         vistos.add(u)
+        enciclopedia = re.match(r"https?://en\.(?:m\.)?wikipedia\.org/wiki/([^#?]+)", u)
         try:
-            texto, _ = bajar(u)
-        except (requests.RequestException, LookupError):
+            texto = wikipedia(urllib.parse.unquote(enciclopedia.group(1)), 5000) if enciclopedia else limpiar_html(bajar(u)[0])[:5000]
+        except (requests.RequestException, LookupError, ValueError, StopIteration):
             continue
         if texto:
-            salida.append(f"[{u}]\n{limpiar_html(texto)[:5000]}")
+            salida.append(f"[{u}]\n{texto}")
     return "\n\n".join(salida)
 
 
@@ -395,11 +402,11 @@ def subastas(plazo: str) -> Serie:
     return sorted(salida)
 
 
-def wikipedia(titulo: str) -> str:
+def wikipedia(titulo: str, letras: int = 3500) -> str:
     url = "https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode({
         "action": "query", "prop": "extracts", "explaintext": 1, "redirects": 1, "format": "json", "titles": titulo})
     pagina = next(iter(json.loads(bajar(url)[0])["query"]["pages"].values()))
-    return (pagina.get("extract") or "")[:3500]
+    return (pagina.get("extract") or "")[:letras]
 
 
 def resumen_serie(nombre: str, serie: Serie, resuelve: datetime | None) -> str:
@@ -841,7 +848,7 @@ def diagnostico() -> int:
         casos += [("búsqueda " + m, modelo, (m, True)) for m in g.elegir(MODELOS_BUSQUEDA, 9)]
         casos += [("voto " + m, modelo, (m, False)) for m in g.elegir(MODELOS_PRONOSTICO, 20)]
     casos += [("FRED", lambda c: len(fred(c)), "DGS10"), ("subastas del Tesoro", lambda c: len(subastas(c)), "4-Week"),
-              ("notas del Tesoro", lambda c: len(subastas(c)), "10-Year"), ("artículos", lambda c: len(articulos([c])), "Federal Reserve interest rates"),
+              ("notas del Tesoro", lambda c: len(subastas(c)), "10-Year"), ("artículos", lambda c: len(articulos(c)), ["Federal Reserve interest rates decision", "Treasury bill auction results"]),
               ("titulares", lambda c: len(noticias(c).splitlines()), "Treasury bill auction"), ("Wikipedia", lambda c: len(wikipedia(c)), "United States Treasury security")]
 
     def probar(caso):
