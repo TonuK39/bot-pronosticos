@@ -2,8 +2,9 @@ name: Pronósticos
 
 on:
   schedule:
-    # Las preguntas abren solo 3 horas, a cualquier hora: se revisa cada 30 minutos.
-    - cron: "11,41 * * * *"
+    # Las preguntas abren solo 3 horas, a cualquier hora. GitHub se retrasa y se salta vueltas,
+    # así que se pide una cada 20 minutos.
+    - cron: "7,27,47 * * * *"
   workflow_dispatch:
     inputs:
       torneos:

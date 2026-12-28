@@ -1,6 +1,6 @@
 # Bot de pronósticos
 
-Contesta solo las preguntas de los torneos para bots de [Metaculus](https://www.metaculus.com/futureeval/): MiniBench y la temporada de primavera 2027 de FutureEval. Corre en GitHub Actions cada 30 minutos, sin servidor y sin costo.
+Contesta solo las preguntas de los torneos para bots de [Metaculus](https://www.metaculus.com/futureeval/): MiniBench y la temporada de primavera 2027 de FutureEval. Corre en GitHub Actions cada 20 minutos (GitHub se salta algunas vueltas), sin servidor y sin costo.
 
 ## Qué hace en cada vuelta
 
