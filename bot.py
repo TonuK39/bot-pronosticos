@@ -298,7 +298,7 @@ def limpiar_html(texto: str) -> str:
 def bajar(url: str, segundos: float = 20, tope: int = 1_500_000, espera: float = 12) -> tuple[str, str]:
     """Texto y tipo de una página, con límite de tamaño y de tiempo total."""
     inicio = time.time()
-    with requests.get(url, headers=UA, timeout=(8, espera), stream=True) as r:
+    with requests.get(url, headers=UA, timeout=(max(8.0, espera * 0.7), espera), stream=True) as r:
         tipo = r.headers.get("Content-Type", "text/html")
         if not r.ok or not re.search(r"text|json|xml|csv", tipo):
             return "", tipo
