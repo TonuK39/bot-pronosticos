@@ -52,7 +52,7 @@ SEG_LLAMADA = 90
 SEG_INVESTIGAR = 200
 SEG_VOTAR = 230
 SEG_PREGUNTA = 480
-MIN_ESPERAR = 100     # con más minutos que estos para el cierre y sin búsqueda web, se espera a la siguiente vuelta
+MIN_ESPERAR = 120     # con más minutos que estos para el cierre y sin búsqueda web, se espera a la siguiente vuelta
 
 # Las reglas prohíben ajustar el bot para una pregunta que ya está abierta. Estas se vieron abiertas
 # mientras se cambiaba el código, así que no se contestan.
