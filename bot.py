@@ -2,7 +2,7 @@
 
 Corre solo en GitHub Actions. En cada vuelta:
   1. pide las preguntas abiertas que todavía no ha contestado,
-  2. investiga cada una (búsqueda web, titulares, página fuente, series oficiales y precios),
+  2. investiga cada una (búsqueda web, noticias, página fuente y series oficiales),
   3. pide un pronóstico a varios modelos y los combina,
   4. envía UN solo pronóstico por pregunta y su comentario privado.
 
@@ -295,10 +295,10 @@ def limpiar_html(texto: str) -> str:
     return re.sub(r"\s+", " ", limpio).strip()
 
 
-def bajar(url: str, segundos: float = 20, tope: int = 1_500_000) -> tuple[str, str]:
+def bajar(url: str, segundos: float = 20, tope: int = 1_500_000, espera: float = 12) -> tuple[str, str]:
     """Texto y tipo de una página, con límite de tamaño y de tiempo total."""
     inicio = time.time()
-    with requests.get(url, headers=UA, timeout=(8, 12), stream=True) as r:
+    with requests.get(url, headers=UA, timeout=(8, espera), stream=True) as r:
         tipo = r.headers.get("Content-Type", "text/html")
         if not r.ok or not re.search(r"text|json|xml|csv", tipo):
             return "", tipo
@@ -322,6 +322,36 @@ def noticias(consulta: str, cuantas: int = 12) -> str:
                      for i in list(raiz.iter("item"))[:cuantas])
 
 
+def articulos(consultas: list[str], cuantos: int = 4) -> str:
+    """Texto de noticias recientes. GDELT, una API abierta, da las direcciones; pide una consulta cada 5 segundos."""
+    vistos, salida = set(), []
+    for i, consulta in enumerate(consultas[:2]):
+        if i:
+            time.sleep(6)
+        limpia = " ".join(re.findall(r"[\w$%.-]{2,}", consulta)[:7])
+        url = "https://api.gdeltproject.org/api/v2/doc/doc?" + urllib.parse.urlencode({
+            "query": f"{limpia} sourcelang:english", "mode": "artlist", "maxrecords": 12, "format": "json", "timespan": "3w", "sort": "hybridrel"})
+        try:
+            notas = json.loads(bajar(url, segundos=40, espera=35)[0]).get("articles", [])
+        except (requests.RequestException, ValueError):
+            continue
+        for n in notas:
+            if len(salida) >= cuantos:
+                break
+            if n.get("domain") in vistos or not str(n.get("url", "")).startswith("http"):
+                continue
+            vistos.add(n.get("domain"))   # una nota por medio, para no repetir la misma
+            try:
+                pagina = bajar(n["url"], segundos=12)[0]
+            except (requests.RequestException, LookupError):
+                continue
+            parrafos = [limpiar_html(x) for x in re.findall(r"<p\b[^>]*>(.{40,3000}?)</p>", pagina, re.S | re.I)[:60]]
+            texto = " ".join(x for x in parrafos if len(x) > 60)[:2000]
+            if len(texto) > 300:
+                salida.append(f"[{n.get('domain')}, {str(n.get('seendate'))[:8]}] {n.get('title')}\n{texto}")
+    return "\n\n".join(salida)
+
+
 def pagina_fuente(q: dict) -> str:
     """Texto de las páginas que la propia pregunta cita como fuente de resolución."""
     urls = re.findall(r"https?://[^\s)\]>\"']+", f"{q['criterios']} {q['letra_chica']} {q['descripcion']}")
@@ -341,12 +371,6 @@ def pagina_fuente(q: dict) -> str:
 
 
 Serie = list[tuple[str, float]]   # (fecha, valor), de lo más viejo a lo más nuevo
-
-
-def cotizaciones(clave: str) -> Serie:
-    """Cierres diarios de una acción de EE. UU."""
-    texto, _ = bajar(f"https://stooq.com/q/d/l/?s={urllib.parse.quote(clave.lower().replace('.', '-'))}.us&i=d")
-    return [(f["Date"], float(f["Close"])) for f in list(csv.DictReader(io.StringIO(texto)))[-520:] if f.get("Close")]
 
 
 def fred(ident: str) -> Serie:
@@ -378,12 +402,6 @@ def wikipedia(titulo: str) -> str:
     return (pagina.get("extract") or "")[:3500]
 
 
-def precios(q: dict) -> list[float]:
-    """Cierres si la pregunta trae la clave de una acción de EE. UU., p. ej. (NASDAQ: PRAX)."""
-    m = re.search(r"\((?:NASDAQ|NYSE|NYSEARCA|NYSE ?American|AMEX|CBOE)[^:)]*:\s*([A-Z][A-Z.\-]{0,6})\)", q["titulo"] + " " + q["descripcion"])
-    return [v for _, v in cotizaciones(m.group(1))[-260:]] if m else []
-
-
 def resumen_serie(nombre: str, serie: Serie, resuelve: datetime | None) -> str:
     """Últimos datos y cuánto suele moverse la serie en el plazo que falta, para calibrar los percentiles."""
     texto = f"Data series {nombre}, latest values: " + ", ".join(f"{f}: {v:g}" for f, v in serie[-12:]) + "."
@@ -401,32 +419,12 @@ def resumen_serie(nombre: str, serie: Serie, resuelve: datetime | None) -> str:
     return f"{texto} Past change over {pasos} observations, about the time left until resolution: {cuantiles} (n={len(cambios)})."
 
 
-def dias_habiles(desde: datetime, hasta: datetime) -> int:
-    dias, d = 0, desde.date()
-    while d < hasta.date():
-        d = d.fromordinal(d.toordinal() + 1)
-        dias += d.weekday() < 5
-    return max(1, dias)
-
-
 def fecha(texto: str) -> datetime | None:
     try:
         d = datetime.fromisoformat((texto or "").replace("Z", "+00:00"))
         return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
     except ValueError:
         return None
-
-
-def percentiles_de_precio(serie: list[float], dias: int) -> dict[float, float]:
-    """Paseo aleatorio con volatilidad histórica y colas más anchas que la normal."""
-    rend = [math.log(b / a) for a, b in zip(serie[-121:-1], serie[-120:]) if a > 0 and b > 0]
-    media = sum(rend) / len(rend)
-    larga = math.sqrt(sum((x - media) ** 2 for x in rend) / (len(rend) - 1))
-    cortos = rend[-20:]
-    corta = math.sqrt(sum(x * x for x in cortos) / len(cortos))
-    s = max(0.004, 0.5 * larga + 0.5 * corta) * math.sqrt(dias)
-    z = {0.05: -1.72, 0.10: -1.27, 0.25: -0.62, 0.50: 0.0, 0.75: 0.62, 0.90: 1.27, 0.95: 1.72}
-    return {p: serie[-1] * math.exp(k * s) for p, k in z.items()}
 
 
 ENFOQUES = [
@@ -447,7 +445,6 @@ def planear(g: Gemini, q: dict) -> dict[str, list[str]]:
         f"Today is {datetime.now(timezone.utc):%Y-%m-%d}. Plan the research for a forecasting question. Return JSON with these keys and nothing else:\n"
         '"news": up to 3 short news queries of 3-7 words;\n'
         '"fred": up to 3 FRED series IDs holding the exact or closest statistic, only if you are sure they exist (e.g. "DGS10");\n'
-        '"tickers": up to 2 US stock or ETF symbols if a market price matters (e.g. "AAPL", "SPY");\n'
         '"treasury_auction": the term if the question is about a US Treasury auction (e.g. "4-Week", "10-Year"), else "";\n'
         '"wikipedia": up to 2 exact English Wikipedia article titles with useful history or schedules.\n'
         f"Use empty lists when nothing fits.\n\nQUESTION: {q['titulo']}\n\nRESOLUTION CRITERIA: {q['criterios'][:2000]}\n\n{q['descripcion'][:1000]}")
@@ -455,7 +452,6 @@ def planear(g: Gemini, q: dict) -> dict[str, list[str]]:
         try:
             d = leer_json(g.generar(modelo, texto, como_json=True))
             return {"noticias": filtrar(d.get("news"), r"[^\n]{3,90}", 3), "fred": filtrar(d.get("fred"), r"[A-Z0-9_]{2,30}", 3),
-                    "acciones": filtrar(d.get("tickers"), r"[A-Z]{1,5}(\.[A-Z])?", 2),
                     "subasta": filtrar(d.get("treasury_auction"), r"\d{1,2}-(Day|Week|Year)", 1),
                     "wikipedia": filtrar(d.get("wikipedia"), r"[^\n|#<>\[\]{}]{2,90}", 2)}
         except (RuntimeError, ValueError, AttributeError):
@@ -484,7 +480,7 @@ def buscar_en_web(g: Gemini, q: dict, enfoque: str, turno: int) -> str:
     return ""
 
 
-def investigar(g: Gemini, q: dict) -> tuple[str, list[float]]:
+def investigar(g: Gemini, q: dict) -> str:
     inicio = time.time()
     g.tope = inicio + SEG_INVESTIGAR
     plan, resuelve = planear(g, q), fecha(q["resuelve"])
@@ -494,11 +490,12 @@ def investigar(g: Gemini, q: dict) -> tuple[str, list[float]]:
         return resumen_serie(f"{nombre} {clave}", serie, resuelve) if serie else ""
 
     titulo = re.sub(r"[^\w\s%$.-]", " ", q["titulo"])
+    consultas = plan.get("noticias", [])
     tareas = [("web", buscar_en_web, (g, q, e, i)) for i, e in enumerate(ENFOQUES)]
     tareas += [("subasta", serie_de, ("US Treasury auction high rate", subastas, c)) for c in plan.get("subasta", [])]
     tareas += [("fred", serie_de, ("FRED", fred, c)) for c in plan.get("fred", [])]
-    tareas += [("acción", serie_de, ("daily close", cotizaciones, c)) for c in plan.get("acciones", [])]
-    tareas += [("titulares", noticias, (c, 8)) for c in [titulo] + plan.get("noticias", [])]
+    tareas += [("artículos", articulos, (consultas or [titulo],))]
+    tareas += [("titulares", noticias, (c, 8)) for c in [titulo] + consultas]
     tareas += [("fuente", pagina_fuente, (q,))]
     tareas += [("wikipedia", wikipedia, (c,)) for c in plan.get("wikipedia", [])]
 
@@ -511,20 +508,16 @@ def investigar(g: Gemini, q: dict) -> tuple[str, list[float]]:
     with ThreadPoolExecutor(12) as grupo:
         hallado = [(t[0], r) for t, r in zip(tareas, grupo.map(hacer, tareas)) if r]
     juntar = lambda *nombres: [r for n, r in hallado if n in nombres]
-    partes = juntar("subasta", "fred", "acción") + juntar("web")
+    partes = juntar("subasta", "fred") + juntar("web")
+    partes += ["Text of the resolution source (may be partial):\n" + r for r in juntar("fuente")]
+    partes += ["Recent news articles:\n" + r for r in juntar("artículos")]
     lineas = list(dict.fromkeys(l for r in juntar("titulares") for l in r.splitlines()))
     if lineas:
         partes.append("Recent headlines:\n" + "\n".join(lineas[:24]))
-    partes += ["Text of the resolution source (may be partial):\n" + r for r in juntar("fuente")]
     partes += ["Background from Wikipedia:\n" + r for r in juntar("wikipedia")]
-    try:
-        cierres = precios(q)
-    except Exception:
-        cierres = []
     cuenta = Counter(n for n, _ in hallado)
-    aviso(f"  investigación: {', '.join(f'{n} {c}' for n, c in cuenta.items()) or 'nada'}"
-          f"{f', cierres {len(cierres)}' if cierres else ''}, {time.time() - inicio:.0f} s")
-    return "\n\n---\n\n".join(partes), cierres
+    aviso(f"  investigación: {', '.join(f'{n} {c}' for n, c in cuenta.items()) or 'nada'}, {time.time() - inicio:.0f} s")
+    return "\n\n---\n\n".join(partes)
 
 
 # ---------------------------------------------------------------- Pronóstico
@@ -638,8 +631,8 @@ def cdf_de_percentiles(q: dict, pares: dict[float, float]) -> list[float]:
         if puntos and l <= puntos[-1][0] + 1e-9:
             l = puntos[-1][0] + 1e-6
         puntos.append([l, p])
-    (l0, p0), (l1, p1) = puntos[0], puntos[1]
-    (m1, r1), (m0, r0) = puntos[-2], puntos[-1]
+    (l0, p0), (l1, _) = puntos[0], puntos[1]
+    (m1, _), (m0, r0) = puntos[-2], puntos[-1]
     ancho = max(puntos[-1][0] - puntos[0][0], 1e-4)
     cola_izq = max((l1 - l0) * 1.2, ancho * 0.05)
     cola_der = max((m0 - m1) * 1.2, ancho * 0.05)
@@ -704,7 +697,7 @@ def estandarizar(q: dict, cdf: list[float]) -> list[float]:
     return [round(min(1.0, max(0.0, v)), 10) for v in salida]
 
 
-def combinar(q: dict, votos: list[dict], extra: list[float] | None = None) -> dict:
+def combinar(q: dict, votos: list[dict]) -> dict:
     """Une los pronósticos y devuelve la carga lista para enviar."""
     if q["tipo"] == "binary":
         logit = sum(math.log(v["p"] / (1 - v["p"])) for v in votos) / len(votos)
@@ -722,8 +715,6 @@ def combinar(q: dict, votos: list[dict], extra: list[float] | None = None) -> di
         return {"probability_yes_per_category": {o: round(x, 6) for o, x in zip(q["opciones"], redondo)}}
     curvas = [cdf_de_percentiles(q, v["q"]) for v in votos]
     media = [sum(c[i] for c in curvas) / len(curvas) for i in range(q["puntos"])]
-    if extra:
-        media = [0.35 * a + 0.65 * b for a, b in zip(media, extra)] if votos else extra
     n = q["puntos"]
     ancha = [i / (n - 1) for i in range(n)]
     media = [0.97 * a + 0.03 * b for a, b in zip(media, ancha)]
@@ -756,21 +747,14 @@ def votar(g: Gemini, q: dict, investigacion: str) -> list[dict]:
 
 
 def resolver(g: Gemini, q: dict) -> tuple[dict, str]:
-    investigacion, serie = investigar(g, q)
+    investigacion = investigar(g, q)
     votos = votar(g, q, investigacion)
-    extra = None
-    if q["tipo"] == "numeric" and len(serie) > 40 and re.search(r"\b(clos|price|settle)", q["titulo"], re.I) and -0.1 < lugar(q, serie[-1]) < 1.1:
-        fin = fecha(q["resuelve"]) or datetime.now(timezone.utc)
-        extra = cdf_de_percentiles(q, percentiles_de_precio(serie, dias_habiles(datetime.now(timezone.utc), fin)))
-    if not votos and extra is None:
+    if not votos:
         raise RuntimeError("ningún modelo contestó")
-    carga = combinar(q, votos, extra) if votos else {"continuous_cdf": estandarizar(q, extra)}
     notas = "\n\n".join(f"**{v['modelo']}**: {v['razon']}" for v in votos)
-    if extra:
-        notas += "\n\n**Price model**: random walk from the last close using recent realized volatility."
     comentario = ("Automated forecast. It combines several language models, each given the same research, "
                   f"with no human input.\n\n{notas}\n\n**Research summary**\n\n{investigacion[:3500]}")
-    return carga, comentario
+    return combinar(q, votos), comentario
 
 
 # ---------------------------------------------------------------- Vuelta completa
@@ -857,7 +841,7 @@ def diagnostico() -> int:
         casos += [("búsqueda " + m, modelo, (m, True)) for m in g.elegir(MODELOS_BUSQUEDA, 9)]
         casos += [("voto " + m, modelo, (m, False)) for m in g.elegir(MODELOS_PRONOSTICO, 20)]
     casos += [("FRED", lambda c: len(fred(c)), "DGS10"), ("subastas del Tesoro", lambda c: len(subastas(c)), "4-Week"),
-              ("notas del Tesoro", lambda c: len(subastas(c)), "10-Year"), ("acciones", lambda c: len(cotizaciones(c)), "AAPL"),
+              ("notas del Tesoro", lambda c: len(subastas(c)), "10-Year"), ("artículos", lambda c: len(articulos([c])), "Federal Reserve interest rates"),
               ("titulares", lambda c: len(noticias(c).splitlines()), "Treasury bill auction"), ("Wikipedia", lambda c: len(wikipedia(c)), "United States Treasury security")]
 
     def probar(caso):
@@ -871,13 +855,6 @@ def diagnostico() -> int:
     with ThreadPoolExecutor(20) as grupo:
         for linea in grupo.map(probar, casos):
             aviso(linea)
-    for url in ("https://stooq.com/q/d/l/?s=aapl.us&i=d",
-                "https://api.gdeltproject.org/api/v2/doc/doc?query=treasury%20bill%20auction&mode=artlist&maxrecords=5&format=json&timespan=1w"):
-        try:
-            r = requests.get(url, headers=UA, timeout=20)
-            aviso(f"{url[:45]} -> {r.status_code} {r.headers.get('Content-Type')} {re.sub(chr(10), ' ', r.text[:160])}")
-        except requests.RequestException as e:
-            aviso(f"{url[:45]} -> {type(e).__name__}")
     return 0
 
 

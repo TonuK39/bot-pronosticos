@@ -93,14 +93,6 @@ def test_rechaza_respuestas_malas():
         bot.validar(pregunta("multiple_choice", opciones=["Sí", "No"]), {"probabilities": {"Otra": 1}})
 
 
-def test_modelo_de_precios():
-    rng, serie = random.Random(1), [100.0]
-    for _ in range(259):
-        serie.append(serie[-1] * math.exp(rng.gauss(0, 0.02)))
-    p = bot.percentiles_de_precio(serie, 4)
-    assert p[0.5] == serie[-1] and 0.85 < p[0.05] / serie[-1] < 0.97 and 1.03 < p[0.95] / serie[-1] < 1.18
-
-
 # ------------------------------------------------------------ recorrido completo
 
 class Resp:
@@ -178,7 +170,7 @@ def mundo(monkeypatch):
             return Resp({"candidates": [{"content": {"parts": [{"text": "El último dato es 42 (2026-12-26). SECRETO"}]},
                                          "groundingMetadata": {"webSearchQueries": ["x"], "groundingChunks": [{"web": {"title": "ejemplo.org"}}]}}]})
         if "Plan the research" in texto:
-            salida = ('{"news": ["precio de acme"], "fred": ["DGS10", "; rm -rf"], "tickers": ["ACME"], '
+            salida = ('{"news": ["precio de acme"], "fred": ["DGS10", "; rm -rf"], '
                       '"treasury_auction": "4-Week", "wikipedia": ["Acme"]}')
         elif '"probability":' in texto:
             salida = '{"reasoning":"r","probability":0.7}'
@@ -194,8 +186,10 @@ def mundo(monkeypatch):
 
     def suelto(url, **k):
         estado["paginas"].append(url)
-        if "stooq" in url:
-            return Resp(texto="Date,Open,High,Low,Close,Volume\n" + "\n".join(f"2026-01-01,1,1,1,{50 + (i % 5)},1" for i in range(200)), tipo="text/csv")
+        if "gdelt" in url:
+            return Resp({"articles": [{"url": f"https://medio{i % 3}.org/n{i}", "domain": f"medio{i % 3}.org", "title": f"Nota {i}", "seendate": "20261226T000000Z"} for i in range(6)]})
+        if "//medio" in url:
+            return Resp(texto="<nav>Menú</nav>" + "<p>" + "La nota completa trae el dato que hacía falta. " * 10 + "</p><p>corto</p>", tipo="text/html")
         if "news.google" in url:
             return Resp(texto="<rss><channel><item><title>Titular</title><pubDate>Sat, 26 Dec 2026</pubDate></item></channel></rss>", tipo="text/xml")
         if "fred.stlouisfed" in url:
@@ -227,8 +221,7 @@ def test_recorrido_completo(mundo, capsys):
     revisar_cdf(pregunta(arriba=True), por_id[3]["continuous_cdf"])
     revisar_cdf(pregunta(n=11), por_id[4]["continuous_cdf"])
     revisar_cdf(pregunta(arriba=True), por_id[5]["continuous_cdf"])
-    # el precio simulado ronda 50-54: el modelo de precios debe dominar sobre el "5" de los modelos de lenguaje
-    assert por_id[3]["continuous_cdf"][90] < 0.5 < por_id[3]["continuous_cdf"][125]
+    assert abs(por_id[3]["continuous_cdf"][10] - 0.5) < 0.03   # la mediana de los modelos es 5 de 100
     assert len(mundo["comentarios"]) == 6 and all(c["is_private"] for c in mundo["comentarios"])
     assert "gemini-3.8-flash-image" not in mundo["modelos"] and mundo["modelos"].count("gemini-3.6-flash") == 1
     assert not any("rm" in u for u in mundo["paginas"] if "fred" in u) and any("id=DGS10&" in u for u in mundo["paginas"])
@@ -261,8 +254,7 @@ def test_si_nadie_contesta_termina_y_avisa(mundo, monkeypatch, capsys):
 
     monkeypatch.setattr(bot.requests.Session, "post", nunca)
     bot.main()
-    assert "ningún modelo contestó" in capsys.readouterr().out
-    assert [p["question"] for p in mundo["pronosticos"]] == [3]  # solo la de acciones, con el modelo de precios
+    assert "ningún modelo contestó" in capsys.readouterr().out and mundo["pronosticos"] == []
 
 
 def test_una_pregunta_trabada_no_frena_a_las_demas(mundo, monkeypatch, capsys):
@@ -296,6 +288,11 @@ def test_paginas_mal_cerradas_no_atoran():
     assert bot.time.time() - inicio < 5
 
 
+def test_articulos_uno_por_medio(mundo):
+    t = bot.articulos(["precio de acme", "otra consulta", "tercera"])
+    assert t.count("La nota completa") >= 3 and [t.count(f"[medio{i}.org") for i in range(3)] == [1, 1, 1] and "Menú" not in t and "corto" not in t
+
+
 def test_descargas_con_tope(monkeypatch):
     class Eterna(Resp):
         def iter_content(self, n):
@@ -321,7 +318,7 @@ def test_diagnostico(mundo, monkeypatch, capsys):
     assert bot.diagnostico() == 0
     pantalla = capsys.readouterr().out
     assert "voto gemini-3.8-flash: bien" in pantalla and "voto gemini-3.6-flash: cuota agotada" in pantalla
-    assert "FRED: bien (300)" in pantalla and "acciones: bien (200)" in pantalla and "SECRETO" not in pantalla
+    assert "FRED: bien (300)" in pantalla and "SECRETO" not in pantalla
 
 
 def test_retirar_y_excluir(mundo, monkeypatch):
