@@ -9,8 +9,11 @@ on:
       torneos:
         description: "Torneos a contestar (para probar usa bot-testing-area)"
         default: "bot-testing-area"
+      maximo:
+        description: "Cuántas preguntas como máximo"
+        default: "10"
       diagnostico:
-        description: "Solo probar qué modelos de Gemini contestan"
+        description: "Solo probar qué modelos y fuentes contestan"
         type: boolean
         default: false
 
@@ -38,6 +41,7 @@ jobs:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TORNEOS: ${{ github.event.inputs.torneos || vars.TORNEOS }}
+          MAX_PREGUNTAS: ${{ inputs.maximo || '10' }}
       - name: Dejar señal de vida una vez por semana
         # GitHub apaga las tareas programadas de un repositorio sin cambios en 60 días.
         if: github.event_name == 'schedule'

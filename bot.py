@@ -203,7 +203,7 @@ class Gemini:
         if self.tropiezos[modelo] >= 2:
             self.agotados.add(modelo)
 
-    def generar(self, modelo: str, texto: str, buscar: bool = False, como_json: bool = False) -> str:
+    def generar(self, modelo: str, texto: str, buscar: bool = False, como_json: bool = False, intentos: int = 2) -> str:
         cuerpo: dict = {"contents": [{"role": "user", "parts": [{"text": texto}]}],
                         "generationConfig": {"temperature": 0.4 if buscar else 0.8}}
         if buscar:
@@ -211,7 +211,7 @@ class Gemini:
         elif como_json:
             cuerpo["generationConfig"]["responseMimeType"] = "application/json"
         cuenta = modelo + "+web" if buscar else modelo   # una cuota de búsqueda agotada no impide votar
-        for intento in range(2):
+        for intento in range(intentos):
             espera = max(0.0, PAUSA_MODELO - (time.time() - self.ultima.get(modelo, 0)))
             queda = self.tope - time.time() - espera
             if queda < 10:
@@ -221,7 +221,8 @@ class Gemini:
             try:
                 r = self.s.post(f"{GEMINI}/models/{modelo}:generateContent", json=cuerpo, timeout=(15, min(SEG_LLAMADA, queda)))
             except requests.RequestException as e:
-                self._tropezar(cuenta)
+                if not buscar:
+                    self._tropezar(cuenta)
                 raise RuntimeError(f"no contestó ({type(e).__name__})") from None
             if r.status_code == 429:
                 if intento == 0 and "PerMinute" in r.text and "PerDay" not in r.text and self.tope - time.time() > 60:
@@ -230,8 +231,9 @@ class Gemini:
                 self.agotados.add(cuenta)
                 raise RuntimeError(f"cuota agotada {motivo(r)}".strip())
             if r.status_code in (500, 502, 503, 504):
-                self._tropezar(cuenta)
-                if cuenta in self.agotados or intento:
+                if not buscar:
+                    self._tropezar(cuenta)
+                if cuenta in self.agotados or intento + 1 >= intentos:
                     raise RuntimeError(f"HTTP {r.status_code}, modelo saturado")
                 time.sleep(6)
                 continue
@@ -451,18 +453,23 @@ def planear(g: Gemini, q: dict) -> dict[str, list[str]]:
 
 
 def buscar_en_web(g: Gemini, q: dict, enfoque: str, turno: int) -> str:
-    modelos = g.elegir(MODELOS_BUSQUEDA, 3, buscar=True)
-    for modelo in modelos[turno:] + modelos[:turno]:   # cada enfoque empieza con un modelo distinto
-        inicio = time.time()
+    """Búsqueda web con fuentes. Los modelos gratuitos se saturan a ratos: se alternan hasta que uno conteste o se acabe el tiempo."""
+    texto = (f"Today is {datetime.now(timezone.utc):%Y-%m-%d}. Search the web to help forecast this question. {enfoque} "
+             "Give exact numbers and dates with their source. Do not give a probability. Say clearly what you could not find.\n\n"
+             f"QUESTION: {q['titulo']}\n\nRESOLUTION CRITERIA: {q['criterios'][:2500]}\n\n{q['letra_chica'][:1200]}")
+    inicio, fallas = time.time(), Counter()
+    for vuelta in range(8):
+        modelos = g.elegir(MODELOS_BUSQUEDA, 3, buscar=True)
+        if not modelos or g.tope - time.time() < 25:
+            break
+        modelo = modelos[(vuelta + turno) % len(modelos)]
         try:
-            texto = g.generar(modelo, (
-                f"Today is {datetime.now(timezone.utc):%Y-%m-%d}. Search the web to help forecast this question. {enfoque} "
-                "Give exact numbers and dates with their source. Do not give a probability. Say clearly what you could not find.\n\n"
-                f"QUESTION: {q['titulo']}\n\nRESOLUTION CRITERIA: {q['criterios'][:2500]}\n\n{q['letra_chica'][:1200]}"), buscar=True)
-            aviso(f"  búsqueda con {modelo}: bien, {time.time() - inicio:.0f} s")
-            return texto[:7000]
+            hallado = g.generar(modelo, texto, buscar=True, intentos=1)
+            aviso(f"  búsqueda {turno + 1} con {modelo}: bien al intento {vuelta + 1}, {time.time() - inicio:.0f} s")
+            return hallado[:7000]
         except RuntimeError as e:
-            aviso(f"  búsqueda con {modelo}: {e}, {time.time() - inicio:.0f} s")
+            fallas[f"{modelo} {e}"] += 1
+    aviso(f"  búsqueda {turno + 1}: sin resultado, {time.time() - inicio:.0f} s; " + ", ".join(f"{k} x{n}" for k, n in fallas.items()))
     return ""
 
 
@@ -817,6 +824,13 @@ def diagnostico() -> int:
     with ThreadPoolExecutor(20) as grupo:
         for linea in grupo.map(probar, casos):
             aviso(linea)
+    for url in ("https://stooq.com/q/d/l/?s=aapl.us&i=d",
+                "https://api.gdeltproject.org/api/v2/doc/doc?query=treasury%20bill%20auction&mode=artlist&maxrecords=5&format=json&timespan=1w"):
+        try:
+            r = requests.get(url, headers=UA, timeout=20)
+            aviso(f"{url[:45]} -> {r.status_code} {r.headers.get('Content-Type')} {re.sub(chr(10), ' ', r.text[:160])}")
+        except requests.RequestException as e:
+            aviso(f"{url[:45]} -> {type(e).__name__}")
     return 0
 
 
