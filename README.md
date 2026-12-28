@@ -33,12 +33,14 @@ Van en **Settings → Secrets and variables → Actions**, nunca en el código:
 - `mostrar`: enseña el pronóstico y el razonamiento, solo en el torneo de práctica.
 - `diagnostico`: `fuentes` revisa las páginas de datos; `modelos` revisa los modelos, pero gasta peticiones del día (hay 20 por modelo).
 - `retirar`: retira el pronóstico de las preguntas que indiques.
+- `cadena`: al terminar, pide la vuelta siguiente en 25 minutos, y así una tras otra.
 
 ## Cambiar algo
 
 - **Regla del torneo:** no se puede ajustar el bot para una pregunta que ya está abierta, ni ver su pronóstico y repetirlo. Los cambios se prueban en `bot-testing-area`.
 - **Torneos:** crea la variable `TORNEOS` en Settings → Secrets and variables → Actions → Variables, con los nombres separados por comas.
-- **Apagarlo:** Actions → Pronósticos → menú de los tres puntos → Disable workflow.
+- **Relevo:** GitHub no siempre dispara el horario. Por eso cada vuelta deja en espera a la siguiente: el entorno `espera` (Settings → Environments) tiene un temporizador de 25 minutos que no ocupa ninguna máquina. Para arrancar la cadena a mano, marca `cadena` en Run workflow.
+- **Apagarlo:** Actions → Pronósticos → menú de los tres puntos → Disable workflow. Detiene el horario y el relevo.
 - **Pruebas:** `pip install -r requirements.txt pytest forecasting-tools && pytest pruebas`
 
 Hecho con ayuda de Claude.

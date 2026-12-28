@@ -25,16 +25,20 @@ on:
         type: choice
         options: ["no", "fuentes", "modelos"]
         default: "no"
-
-concurrency:
-  group: pronosticos
-  cancel-in-progress: false
+      cadena:
+        description: "Al terminar, pedir la vuelta siguiente en 25 minutos (y así una tras otra)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   pronosticar:
+    # El turno se cuida aquí y no en todo el flujo, para que la espera de abajo no detenga otras vueltas.
+    concurrency:
+      group: pronosticos
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 28
     steps:
@@ -65,3 +69,29 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add .semana && git commit -q -m "Señal de vida $semana" && git push -q
           fi
+
+  siguiente:
+    # Relevo por si el horario de GitHub no se dispara. El entorno "espera" tiene un temporizador de 25 minutos
+    # que no ocupa ninguna máquina; al cumplirse, esta tarea pide la vuelta siguiente y termina en segundos.
+    # Para detener la cadena: desactivar el flujo en la pestaña Actions, o cancelar la espera.
+    needs: pronosticar
+    if: ${{ always() && (github.event_name == 'schedule' || inputs.cadena) }}
+    concurrency:
+      group: siguiente          # solo sobrevive una espera a la vez: la más nueva
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment: espera
+    permissions:
+      actions: write
+    steps:
+      - name: Pedir la vuelta siguiente
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TORNEOS: ${{ github.event.inputs.torneos || vars.TORNEOS || 'minibench,spring-futureeval-2027' }}
+        run: |
+          for intento in 1 2 3; do
+            gh workflow run pronosticos.yml -R "$GITHUB_REPOSITORY" --ref main -f torneos="$TORNEOS" -f maximo=10 -f cadena=true && exit 0
+            sleep 20
+          done
+          exit 1
