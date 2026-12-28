@@ -62,6 +62,10 @@ def aviso(texto: str) -> None:
     print(f"[{datetime.now(timezone.utc):%H:%M:%S}] {texto}", flush=True)
 
 
+class Inservible(ValueError):
+    """Un modelo contestó algo que no se puede usar. El mensaje nunca lleva cifras del pronóstico."""
+
+
 class Demora(BaseException):
     """Algo pasó de su tiempo. Hereda de BaseException para que ningún 'except Exception' la esconda."""
 
@@ -560,7 +564,7 @@ def pedir_pronostico(g: Gemini, modelo: str, q: dict, investigacion: str, lente:
         f"{lente}\n{instrucciones(q)}"), como_json=True)
     m = re.search(r"\{.*\}", texto, re.S)
     if not m:
-        raise ValueError("respuesta sin JSON")
+        raise Inservible("respuesta sin JSON")
     return validar(q, json.loads(m.group(0)))
 
 
@@ -569,13 +573,13 @@ def validar(q: dict, d: dict) -> dict:
     if q["tipo"] == "binary":
         p = float(d["probability"])
         if not 0 <= p <= 1:
-            raise ValueError("probabilidad fuera de rango")
+            raise Inservible("probabilidad fuera de rango")
         return {"p": min(0.99, max(0.01, p)), "razon": razon}
     if q["tipo"] == "multiple_choice":
         crudo = {str(k): max(0.0, float(v)) for k, v in d["probabilities"].items()}
         v = [crudo.get(o, 0.0) for o in q["opciones"]]
         if sum(v) < 0.5:
-            raise ValueError("opciones no reconocidas")
+            raise Inservible("opciones no reconocidas")
         return {"v": [x / sum(v) for x in v], "razon": razon}
     pares = {}
     for k, v in d["percentiles"].items():
@@ -583,15 +587,15 @@ def validar(q: dict, d: dict) -> dict:
         if q["tipo"] == "date":
             f = fecha(str(v))
             if f is None:
-                raise ValueError("fecha ilegible")
+                raise Inservible("fecha ilegible")
             pares[p] = f.timestamp()
         else:
             pares[p] = float(str(v).replace(",", ""))
     if len(pares) < 5:
-        raise ValueError("faltan percentiles")
+        raise Inservible("faltan percentiles")
     orden = sorted(pares)
     if sorted(pares.values()) != [pares[p] for p in orden]:
-        raise ValueError("percentiles desordenados")
+        raise Inservible("percentiles desordenados")
     return {"q": {p: pares[p] for p in orden}, "razon": razon}
 
 
@@ -720,7 +724,7 @@ def votar(g: Gemini, q: dict, investigacion: str) -> list[dict]:
         except RuntimeError as e:
             voto, razon = None, str(e)
         except (ValueError, KeyError, TypeError, AttributeError) as e:
-            voto, razon = None, f"respuesta inservible ({type(e).__name__})"
+            voto, razon = None, f"respuesta inservible ({e if isinstance(e, Inservible) else type(e).__name__})"
         aviso(f"  voto de {modelo}: {razon}, {time.time() - inicio:.0f} s")
         return voto
 
@@ -785,6 +789,8 @@ def main() -> int:
                 carga, comentario = resolver(g, q)
             m.pronosticar(q["id"], carga)
             enviadas += 1
+            if os.getenv("MOSTRAR") == "true" and TORNEOS == ["bot-testing-area"]:   # solo en el torneo de práctica
+                mostrar(q, carga, comentario)
             try:
                 m.comentar(q["post_id"], comentario)
             except RuntimeError as e:
@@ -795,6 +801,21 @@ def main() -> int:
             aviso(f"Pregunta {q['id']} ({q['tipo']}): no se envió ({type(e).__name__}: {e})")
     aviso(f"Listo: {enviadas} enviadas, {fallas} con falla.")
     return 1 if fallas and not enviadas else 0
+
+
+def mostrar(q: dict, carga: dict, comentario: str) -> None:
+    curva = carga.get("continuous_cdf")
+    if curva:
+        n, lo, hi, cero = len(curva), float(q["min"]), float(q["max"]), q["cero"]
+        def valor(i):
+            x = i / (n - 1)
+            if cero is None:
+                return lo + (hi - lo) * x
+            r = (hi - float(cero)) / (lo - float(cero))
+            return lo + (hi - lo) * (r ** x - 1) / (r - 1)
+        puntos = {p: valor(next((i for i, y in enumerate(curva) if y >= p), n - 1)) for p in PERCENTILES}
+        carga = {f"{int(p * 100)}%": iso(v) if q["tipo"] == "date" else round(v, 4) for p, v in puntos.items()}
+    print(f"=== {q['titulo']}\nCierra {q['cierra']}, resuelve {q['resuelve']}, rango {q['min']} a {q['max']}\n{carga}\n{comentario[:7000]}\n===", flush=True)
 
 
 def diagnostico() -> int:

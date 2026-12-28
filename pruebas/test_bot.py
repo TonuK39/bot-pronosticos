@@ -247,7 +247,8 @@ def test_si_un_modelo_no_contesta_sigue_con_los_demas(mundo, monkeypatch, capsys
 
     monkeypatch.setattr(bot.requests.Session, "post", lento)
     assert bot.main() == 0 and len(mundo["pronosticos"]) == 6
-    assert len(intentos) <= 4  # dos tropiezos por modelo y no se vuelve a llamar
+    # al que vota se le dan dos oportunidades por vuelta; el de búsqueda alterna con el otro y no se descarta
+    assert sum("hydrogen" in u for u in intentos) == 2
     assert "no contestó (ReadTimeout)" in capsys.readouterr().out
 
 
@@ -315,6 +316,15 @@ def test_diagnostico(mundo, capsys):
     pantalla = capsys.readouterr().out
     assert "voto gemini-3.8-flash: bien" in pantalla and "voto gemini-3.6-flash: cuota agotada" in pantalla
     assert "FRED: bien (300)" in pantalla and "acciones: bien (200)" in pantalla and "SECRETO" not in pantalla
+
+
+def test_mostrar_solo_en_practica(mundo, monkeypatch, capsys):
+    monkeypatch.setenv("MOSTRAR", "true")
+    assert bot.main() == 0 and "SECRETO" not in capsys.readouterr().out
+    monkeypatch.setattr(bot, "TORNEOS", ["bot-testing-area", "minibench"])
+    assert bot.main() == 0 and "SECRETO" not in capsys.readouterr().out
+    monkeypatch.setattr(bot, "TORNEOS", ["bot-testing-area"])
+    assert bot.main() == 0 and "SECRETO" in capsys.readouterr().out
 
 
 def test_sin_fuentes_no_se_usa_la_busqueda(mundo, monkeypatch, capsys):
