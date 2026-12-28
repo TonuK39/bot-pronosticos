@@ -18,10 +18,13 @@ import json
 import math
 import os
 import re
+import signal
 import sys
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import requests
@@ -41,12 +44,36 @@ MODELOS_BUSQUEDA = [r"gemini-2\.5-flash-lite", r"gemini-2\.5-flash", r"gemini-3\
 MIEMBROS = 3          # modelos distintos por pregunta
 PAUSA_MODELO = 13.0   # la capa gratuita permite unas 5 peticiones por minuto y modelo
 
+# Topes en segundos: si Gemini o una página no contestan, se sigue con lo que haya.
+SEG_LLAMADA = 90
+SEG_INVESTIGAR = 170
+SEG_VOTAR = 230
+SEG_PREGUNTA = 480
+
 PERCENTILES = [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95]
 UA = {"User-Agent": "Mozilla/5.0 (compatible; metaculus-forecast-bot)"}
 
 
 def aviso(texto: str) -> None:
     print(f"[{datetime.now(timezone.utc):%H:%M:%S}] {texto}", flush=True)
+
+
+class Demora(BaseException):
+    """Algo pasó de su tiempo. Hereda de BaseException para que ningún 'except Exception' la esconda."""
+
+
+@contextmanager
+def limite(segundos: float):
+    """Corta lo que haya adentro si pasa del tiempo dado, sea red, espera o texto pesado."""
+    def sonar(*_):
+        raise Demora(f"pasó de {segundos:.0f} s")
+    anterior = signal.signal(signal.SIGALRM, sonar)
+    signal.setitimer(signal.ITIMER_REAL, max(1.0, segundos))
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, anterior)
 
 
 # ---------------------------------------------------------------- Metaculus
@@ -134,7 +161,9 @@ class Gemini:
         self.s = requests.Session()
         self.s.headers.update({"x-goog-api-key": llave, "Content-Type": "application/json"})
         self.agotados: set[str] = set()
+        self.tropiezos: Counter = Counter()   # veces que un modelo no contestó en esta vuelta
         self.ultima: dict[str, float] = {}
+        self.tope = float("inf")              # hora límite de la etapa en curso
         self.disponibles = self._listar()
 
     def _listar(self) -> list[str]:
@@ -164,6 +193,12 @@ class Gemini:
                 break
         return elegidos
 
+    def _tropezar(self, modelo: str) -> None:
+        """Dos tropiezos en la misma vuelta y el modelo ya no se usa hasta la siguiente."""
+        self.tropiezos[modelo] += 1
+        if self.tropiezos[modelo] >= 2:
+            self.agotados.add(modelo)
+
     def generar(self, modelo: str, texto: str, buscar: bool = False, como_json: bool = False) -> str:
         cuerpo: dict = {"contents": [{"role": "user", "parts": [{"text": texto}]}],
                         "generationConfig": {"temperature": 0.4 if buscar else 0.8}}
@@ -171,28 +206,34 @@ class Gemini:
             cuerpo["tools"] = [{"google_search": {}}]
         elif como_json:
             cuerpo["generationConfig"]["responseMimeType"] = "application/json"
-        for intento in range(3):
-            espera = PAUSA_MODELO - (time.time() - self.ultima.get(modelo, 0))
-            if espera > 0:
-                time.sleep(espera)
+        for intento in range(2):
+            espera = max(0.0, PAUSA_MODELO - (time.time() - self.ultima.get(modelo, 0)))
+            queda = self.tope - time.time() - espera
+            if queda < 10:
+                raise RuntimeError("sin tiempo")
+            time.sleep(espera)
             self.ultima[modelo] = time.time()
             try:
-                r = self.s.post(f"{GEMINI}/models/{modelo}:generateContent", json=cuerpo, timeout=150)
-            except requests.RequestException:
-                continue
+                r = self.s.post(f"{GEMINI}/models/{modelo}:generateContent", json=cuerpo, timeout=(15, min(SEG_LLAMADA, queda)))
+            except requests.RequestException as e:
+                self._tropezar(modelo)
+                raise RuntimeError(f"no contestó ({type(e).__name__})") from None
             if r.status_code == 429:
-                if intento == 0 and "PerDay" not in r.text:
+                if intento == 0 and "PerDay" not in r.text and self.tope - time.time() > 60:
                     time.sleep(35)
                     continue
                 self.agotados.add(modelo)
-                raise RuntimeError("cuota agotada")
+                raise RuntimeError(f"cuota agotada {motivo(r)}".strip())
             if r.status_code in (500, 502, 503, 504):
-                time.sleep(8 * (intento + 1))
+                self._tropezar(modelo)
+                if modelo in self.agotados or intento:
+                    raise RuntimeError(f"HTTP {r.status_code}, modelo saturado")
+                time.sleep(6)
                 continue
             if not r.ok:
                 if r.status_code in (400, 403, 404):
                     self.agotados.add(modelo)
-                raise RuntimeError(f"HTTP {r.status_code}")
+                raise RuntimeError(f"HTTP {r.status_code} {motivo(r)}".strip())
             partes = ((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
             salida = "".join(p.get("text", "") for p in partes if not p.get("thought"))
             if salida.strip():
@@ -200,19 +241,56 @@ class Gemini:
         raise RuntimeError("sin respuesta")
 
 
+def motivo(r) -> str:
+    """Razón de un error de Gemini, sin números de proyecto ni nada de la llave."""
+    try:
+        e = r.json().get("error") or {}
+        cuotas = [f"{v.get('quotaId')}={v.get('quotaValue')}" for d in e.get("details", []) for v in d.get("violations", [])]
+        return "; ".join(cuotas) or str(e.get("status") or "")
+    except Exception:
+        return ""
+
+
 # ---------------------------------------------------------------- Investigación
 
 def limpiar_html(texto: str) -> str:
-    texto = re.sub(r"(?is)<(script|style|noscript|svg).*?</\1>", " ", texto)
-    texto = html.unescape(re.sub(r"(?s)<[^>]+>", " ", texto))
-    return re.sub(r"\s+", " ", texto).strip()
+    """Quita marcas en una sola pasada (sin expresiones que se atoren con páginas mal cerradas)."""
+    partes, i = [], 0
+    for _ in range(20000):
+        m = re.compile(r"<(script|style|noscript|svg)\b", re.I).search(texto, i)
+        if not m:
+            partes.append(texto[i:])
+            break
+        partes.append(texto[i:m.start()])
+        fin = re.compile(rf"</{m.group(1)}\s*>", re.I).search(texto, m.end())
+        if not fin:
+            break
+        i = fin.end()
+    limpio = html.unescape(re.sub(r"<[^<>]*>", " ", " ".join(partes)))
+    return re.sub(r"\s+", " ", limpio).strip()
+
+
+def bajar(url: str, segundos: float = 20, tope: int = 1_500_000) -> tuple[str, str]:
+    """Texto y tipo de una página, con límite de tamaño y de tiempo total."""
+    inicio = time.time()
+    with requests.get(url, headers=UA, timeout=(8, 12), stream=True) as r:
+        tipo = r.headers.get("Content-Type", "text/html")
+        if not r.ok or not re.search(r"text|json|xml|csv", tipo):
+            return "", tipo
+        trozos, total = [], 0
+        for t in r.iter_content(65536):
+            trozos.append(t)
+            total += len(t)
+            if total > tope or time.time() - inicio > segundos:
+                break
+        return b"".join(trozos).decode(r.encoding or "utf-8", "replace"), tipo
 
 
 def noticias(consulta: str, cuantas: int = 12) -> str:
     url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
         {"q": consulta[:180], "hl": "en-US", "gl": "US", "ceid": "US:en"})
     try:
-        raiz = ET.fromstring(requests.get(url, headers=UA, timeout=20).content)
+        raiz = ET.fromstring(bajar(url, tope=4_000_000)[0].encode())
     except Exception:
         return ""
     return "\n".join(f"- {(i.findtext('pubDate') or '')[:16]} {i.findtext('title') or ''}"
@@ -229,11 +307,11 @@ def pagina_fuente(q: dict) -> str:
             continue
         vistos.add(u)
         try:
-            r = requests.get(u, headers=UA, timeout=20)
-            if r.ok and "text" in r.headers.get("Content-Type", "text"):
-                salida.append(f"[{u}]\n{limpiar_html(r.text)[:5000]}")
-        except requests.RequestException:
+            texto, _ = bajar(u)
+        except (requests.RequestException, LookupError):
             continue
+        if texto:
+            salida.append(f"[{u}]\n{limpiar_html(texto)[:5000]}")
     return "\n\n".join(salida)
 
 
@@ -244,8 +322,7 @@ def precios(q: dict) -> list[float]:
         return []
     clave = m.group(1).lower().replace(".", "-")
     try:
-        r = requests.get(f"https://stooq.com/q/d/l/?s={clave}.us&i=d", headers=UA, timeout=25)
-        filas = list(csv.DictReader(io.StringIO(r.text)))
+        filas = list(csv.DictReader(io.StringIO(bajar(f"https://stooq.com/q/d/l/?s={clave}.us&i=d")[0])))
         return [float(f["Close"]) for f in filas[-260:] if f.get("Close")]
     except Exception:
         return []
@@ -282,19 +359,23 @@ def percentiles_de_precio(serie: list[float], dias: int) -> dict[float, float]:
 def investigar(g: Gemini, q: dict) -> tuple[str, list[float]]:
     hoy = datetime.now(timezone.utc)
     partes = []
+    g.tope = time.time() + SEG_INVESTIGAR
     for enfoque in (
         "Report the most recent value or status of what is being asked, with its date, and the last several comparable values. Then list scheduled events before resolution.",
         "Give the historical base rate for this kind of event or change over a similar time window, and the strongest evidence for and against each outcome.",
     ):
         for modelo in g.elegir(MODELOS_BUSQUEDA, 3):
+            inicio = time.time()
             try:
                 partes.append(g.generar(modelo, (
                     f"Today is {hoy:%Y-%m-%d}. Search the web to help forecast this question. {enfoque} "
                     "Give exact numbers and dates with their source. Do not give a probability. Say clearly what you could not find.\n\n"
                     f"QUESTION: {q['titulo']}\n\nRESOLUTION CRITERIA: {q['criterios'][:2500]}\n\n{q['letra_chica'][:1200]}"), buscar=True)[:6000])
+                aviso(f"  búsqueda con {modelo}: {time.time() - inicio:.0f} s")
                 break
-            except RuntimeError:
-                continue
+            except RuntimeError as e:
+                aviso(f"  búsqueda con {modelo}: {e}, {time.time() - inicio:.0f} s")
+    inicio = time.time()
     titulares = noticias(re.sub(r"[^\w\s%$.-]", " ", q["titulo"]))
     if titulares:
         partes.append("Recent headlines:\n" + titulares)
@@ -304,6 +385,8 @@ def investigar(g: Gemini, q: dict) -> tuple[str, list[float]]:
     serie = precios(q)
     if len(serie) > 40:
         partes.append(f"Last 15 daily closes: {', '.join(f'{x:.2f}' for x in serie[-15:])}")
+    aviso(f"  titulares: {titulares.count(chr(10)) + 1 if titulares else 0}, página fuente: {len(fuente)} letras, "
+          f"precios: {len(serie)}, {time.time() - inicio:.0f} s")
     return "\n\n---\n\n".join(partes), serie
 
 
@@ -501,18 +584,21 @@ def combinar(q: dict, votos: list[dict], extra: list[float] | None = None) -> di
 def resolver(g: Gemini, q: dict) -> tuple[dict, str]:
     investigacion, serie = investigar(g, q)
     votos, usados = [], []
-    for i in range(MIEMBROS * 2):
+    g.tope = time.time() + SEG_VOTAR
+    for _ in range(MIEMBROS * 2):
         if len(votos) >= MIEMBROS:
             break
         libres = [m for m in g.elegir(MODELOS_PRONOSTICO, 6) if m not in usados] or g.elegir(MODELOS_PRONOSTICO, 6)
         if not libres:
             break
-        modelo = libres[0]
+        modelo, inicio = libres[0], time.time()
         usados.append(modelo)
         try:
             votos.append({**pedir_pronostico(g, modelo, q, investigacion, LENTES[len(votos) % len(LENTES)]), "modelo": modelo})
-        except (RuntimeError, ValueError, KeyError, TypeError, json.JSONDecodeError):
-            continue
+            aviso(f"  voto de {modelo}: {time.time() - inicio:.0f} s")
+        except (RuntimeError, ValueError, KeyError, TypeError) as e:
+            razon = str(e) if isinstance(e, RuntimeError) else f"respuesta inservible ({type(e).__name__})"
+            aviso(f"  voto de {modelo}: {razon}, {time.time() - inicio:.0f} s")
     extra = None
     if q["tipo"] == "numeric" and len(serie) > 40 and re.search(r"\b(clos|price|settle)", q["titulo"], re.I):
         fin = fecha(q["resuelve"]) or datetime.now(timezone.utc)
@@ -556,8 +642,11 @@ def main() -> int:
         if (time.time() - inicio) / 60 > MINUTOS:
             aviso("Se acabó el tiempo de esta vuelta; sigo en la próxima.")
             break
+        aviso(f"Pregunta {q['id']} ({q['tipo']}): empiezo")
         try:
-            carga, comentario = resolver(g, q)
+            # El trabajo de GitHub se corta a los 28 minutos: ninguna pregunta puede pasar del minuto 26.
+            with limite(min(SEG_PREGUNTA, inicio + (MINUTOS + 4) * 60 - time.time())):
+                carga, comentario = resolver(g, q)
             m.pronosticar(q["id"], carga)
             enviadas += 1
             try:
@@ -565,12 +654,29 @@ def main() -> int:
             except RuntimeError as e:
                 aviso(f"Pregunta {q['id']}: pronóstico enviado, falló el comentario ({e})")
             aviso(f"Pregunta {q['id']} ({q['tipo']}): enviada")
-        except Exception as e:  # una pregunta mala no debe frenar a las demás
+        except (Exception, Demora) as e:  # una pregunta mala no debe frenar a las demás
             fallas += 1
             aviso(f"Pregunta {q['id']} ({q['tipo']}): no se envió ({type(e).__name__}: {e})")
     aviso(f"Listo: {enviadas} enviadas, {fallas} con falla.")
     return 1 if fallas and not enviadas else 0
 
 
+def diagnostico() -> int:
+    """Prueba cada modelo con una petición mínima. Solo imprime nombres, tiempos y motivos de error."""
+    g = Gemini(os.environ["GEMINI_API_KEY"])
+    aviso("Modelos de la llave: " + ", ".join(m for m in g.disponibles if not re.search(r"tts|image|embed|live|audio", m)))
+    for patrones, buscar in ((MODELOS_BUSQUEDA, True), (MODELOS_PRONOSTICO, False)):
+        for modelo in g.elegir(patrones, 9):
+            inicio = time.time()
+            pregunta = "What is today's date? Answer in one line." if buscar else 'Return JSON: {"probability": 0.5}'
+            try:
+                g.generar(modelo, pregunta, buscar=buscar, como_json=not buscar)
+                resultado = "bien"
+            except RuntimeError as e:
+                resultado = str(e)
+            aviso(f"{'con' if buscar else 'sin'} búsqueda, {modelo}: {resultado}, {time.time() - inicio:.0f} s")
+    return 0
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(diagnostico() if "--diagnostico" in sys.argv else main())

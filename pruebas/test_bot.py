@@ -107,10 +107,19 @@ class Resp:
     def __init__(self, datos=None, codigo=200, texto=None, tipo="application/json"):
         self.status_code, self._d, self.ok = codigo, datos, codigo < 400
         self.text = texto if texto is not None else json.dumps(datos)
-        self.content, self.headers = self.text.encode(), {"Content-Type": tipo}
+        self.content, self.headers, self.encoding = self.text.encode(), {"Content-Type": tipo}, "utf-8"
 
     def json(self):
         return self._d
+
+    def iter_content(self, n):
+        return (self.content[i:i + n] for i in range(0, len(self.content), n))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
 
 
 def cruda(i, tipo, **k):
@@ -209,6 +218,87 @@ def test_recorrido_completo(mundo, capsys):
     assert "gemini-3.8-flash-image" not in mundo["modelos"] and mundo["modelos"].count("gemini-3.6-flash") == 1
     pantalla = capsys.readouterr().out
     assert "0.7" not in pantalla and "SECRETO" not in pantalla
+
+
+def test_si_un_modelo_no_contesta_sigue_con_los_demas(mundo, monkeypatch, capsys):
+    normal, intentos = bot.requests.Session.post, []
+
+    def lento(self, url, json=None, timeout=None):
+        if "gemini-4-hydrogen" in url or ("tools" in json and "gemini-2.5-flash-lite" in url):
+            intentos.append(url)
+            raise bot.requests.exceptions.ReadTimeout("tarde")
+        assert timeout[1] <= bot.SEG_LLAMADA
+        return normal(self, url, json=json, timeout=timeout)
+
+    monkeypatch.setattr(bot.requests.Session, "post", lento)
+    assert bot.main() == 0 and len(mundo["pronosticos"]) == 6
+    assert len(intentos) <= 4  # dos tropiezos por modelo y no se vuelve a llamar
+    assert "no contestó (ReadTimeout)" in capsys.readouterr().out
+
+
+def test_si_nadie_contesta_termina_y_avisa(mundo, monkeypatch, capsys):
+    def nunca(self, url, json=None, timeout=None):
+        raise bot.requests.exceptions.ConnectTimeout("tarde")
+
+    monkeypatch.setattr(bot.requests.Session, "post", nunca)
+    bot.main()
+    assert "ningún modelo contestó" in capsys.readouterr().out
+    assert [p["question"] for p in mundo["pronosticos"]] == [3]  # solo la de acciones, con el modelo de precios
+
+
+def test_una_pregunta_trabada_no_frena_a_las_demas(mundo, monkeypatch, capsys):
+    normal = bot.investigar
+
+    def trabada(g, q):
+        while q["id"] == 1:
+            pass
+        return normal(g, q)
+
+    monkeypatch.setattr(bot, "investigar", trabada)
+    monkeypatch.setattr(bot, "SEG_PREGUNTA", 1)
+    assert bot.main() == 0
+    assert sorted(p["question"] for p in mundo["pronosticos"]) == [2, 3, 4, 5, 7]
+    assert "Pregunta 1 (binary): no se envió (Demora" in capsys.readouterr().out
+
+
+def test_sin_tiempo_no_llama():
+    g = bot.Gemini.__new__(bot.Gemini)
+    g.agotados, g.tropiezos, g.ultima, g.tope = set(), bot.Counter(), {}, bot.time.time() + 5
+    with pytest.raises(RuntimeError, match="sin tiempo"):
+        g.generar("gemini-x", "hola")
+
+
+def test_paginas_mal_cerradas_no_atoran():
+    inicio = bot.time.time()
+    assert bot.limpiar_html("<p>Hola</p><script>x()</script><svg><b>no</b></svg> fin &amp; ya") == "Hola fin & ya"
+    bot.limpiar_html("<svg " * 200_000)
+    bot.limpiar_html("<script>a</script>" * 60_000)
+    bot.limpiar_html("<" * 1_000_000)
+    assert bot.time.time() - inicio < 5
+
+
+def test_descargas_con_tope(monkeypatch):
+    class Eterna(Resp):
+        def iter_content(self, n):
+            while True:
+                yield b"x" * n
+    monkeypatch.setattr(bot.requests, "get", lambda url, **k: Eterna(texto="", tipo="text/html"))
+    assert len(bot.bajar("https://ejemplo.org", tope=200_000)[0]) < 300_000
+    monkeypatch.setattr(bot.requests, "get", lambda url, **k: Eterna(texto="", tipo="application/pdf"))
+    assert bot.bajar("https://ejemplo.org")[0] == ""
+
+
+def test_el_motivo_no_filtra_el_proyecto():
+    r = Resp({"error": {"status": "RESOURCE_EXHAUSTED", "message": "project 123456789", "details": [
+        {"violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier", "quotaValue": "20"}]}]}}, 429)
+    assert bot.motivo(r) == "GenerateRequestsPerDayPerProjectPerModel-FreeTier=20"
+    assert "123456789" not in bot.motivo(Resp({"error": {"status": "PERMISSION_DENIED", "message": "project 123456789"}}, 403))
+
+
+def test_diagnostico(mundo, capsys):
+    assert bot.diagnostico() == 0
+    pantalla = capsys.readouterr().out
+    assert "sin búsqueda, gemini-3.8-flash: bien" in pantalla and "gemini-3.6-flash: cuota agotada" in pantalla
 
 
 def test_sin_llaves_avisa(monkeypatch, capsys):

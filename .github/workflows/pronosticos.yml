@@ -9,6 +9,10 @@ on:
       torneos:
         description: "Torneos a contestar (para probar usa bot-testing-area)"
         default: "bot-testing-area"
+      diagnostico:
+        description: "Solo probar qué modelos de Gemini contestan"
+        type: boolean
+        default: false
 
 concurrency:
   group: pronosticos
@@ -29,7 +33,7 @@ jobs:
           cache: pip
       - run: pip install -q -r requirements.txt
       - name: Contestar preguntas abiertas
-        run: python bot.py
+        run: python bot.py ${{ inputs.diagnostico && '--diagnostico' || '' }}
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
