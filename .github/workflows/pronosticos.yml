@@ -17,9 +17,10 @@ on:
         type: boolean
         default: false
       diagnostico:
-        description: "Solo probar qué modelos y fuentes contestan"
-        type: boolean
-        default: false
+        description: "En vez de contestar, probar las fuentes o los modelos (los modelos gastan cuota del día)"
+        type: choice
+        options: ["no", "fuentes", "modelos"]
+        default: "no"
 
 concurrency:
   group: pronosticos
@@ -40,7 +41,7 @@ jobs:
           cache: pip
       - run: pip install -q -r requirements.txt
       - name: Contestar preguntas abiertas
-        run: python bot.py ${{ inputs.diagnostico && '--diagnostico' || '' }}
+        run: python bot.py ${{ inputs.diagnostico == 'fuentes' && '--diagnostico' || inputs.diagnostico == 'modelos' && '--diagnostico modelos' || '' }}
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

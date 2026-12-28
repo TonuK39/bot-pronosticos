@@ -311,7 +311,10 @@ def test_el_motivo_no_filtra_el_proyecto():
     assert "123456789" not in bot.motivo(Resp({"error": {"status": "PERMISSION_DENIED", "message": "project 123456789"}}, 403))
 
 
-def test_diagnostico(mundo, capsys):
+def test_diagnostico(mundo, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["bot.py", "--diagnostico"])
+    assert bot.diagnostico() == 0 and mundo["modelos"] == [] and "FRED: bien (300)" in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", ["bot.py", "--diagnostico", "modelos"])
     assert bot.diagnostico() == 0
     pantalla = capsys.readouterr().out
     assert "voto gemini-3.8-flash: bien" in pantalla and "voto gemini-3.6-flash: cuota agotada" in pantalla
@@ -353,6 +356,13 @@ def test_resumen_de_serie():
     t = bot.resumen_serie("X", serie, dias[-1] + bot.timedelta(days=15))
     assert "Past change over 2 observations" in t and "50th percentile +0," in t
     assert "Past change" not in bot.resumen_serie("X", serie[:10], dias[-1])
+
+
+def test_lee_json_mal_formado():
+    assert bot.leer_json('Va:\n```json\n{"reasoning": "sube a \\$5\nmañana", "probability": 0.4}\n```')["probability"] == 0.4
+    for malo in ("nada", "{roto", "{'a': 1}"):
+        with pytest.raises(bot.Inservible):
+            bot.leer_json(malo)
 
 
 def test_filtra_lo_que_propone_el_modelo():
