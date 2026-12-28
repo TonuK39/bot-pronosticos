@@ -662,19 +662,29 @@ def main() -> int:
 
 
 def diagnostico() -> int:
-    """Prueba cada modelo con una petición mínima. Solo imprime nombres, tiempos y motivos de error."""
+    """Prueba cada modelo de texto con una petición mínima. Solo imprime nombres, tiempos y motivos de error."""
+    from concurrent.futures import ThreadPoolExecutor
     g = Gemini(os.environ["GEMINI_API_KEY"])
-    aviso("Modelos de la llave: " + ", ".join(m for m in g.disponibles if not re.search(r"tts|image|embed|live|audio", m)))
-    for patrones, buscar in ((MODELOS_BUSQUEDA, True), (MODELOS_PRONOSTICO, False)):
-        for modelo in g.elegir(patrones, 9):
-            inicio = time.time()
-            pregunta = "What is today's date? Answer in one line." if buscar else 'Return JSON: {"probability": 0.5}'
-            try:
-                g.generar(modelo, pregunta, buscar=buscar, como_json=not buscar)
-                resultado = "bien"
-            except RuntimeError as e:
-                resultado = str(e)
-            aviso(f"{'con' if buscar else 'sin'} búsqueda, {modelo}: {resultado}, {time.time() - inicio:.0f} s")
+    fuera = r"tts|image|embed|live|audio|banana|omni|lyria|robotics|computer|transcribe|antigravity|deep-research|customtools|latest"
+    modelos = [m for m in g.disponibles if not re.search(fuera, m)]
+    aviso(f"{len(modelos)} modelos de texto: " + ", ".join(modelos))
+
+    def probar(caso):
+        modelo, buscar = caso
+        propio = Gemini.__new__(Gemini)  # cada prueba lleva su propia cuenta de tropiezos
+        propio.s, propio.agotados, propio.tropiezos, propio.ultima, propio.tope = g.s, set(), Counter({modelo: 1}), {}, time.time() + 100
+        inicio = time.time()
+        texto = "What is today's date? Answer in one line." if buscar else 'Return JSON: {"probability": 0.5}'
+        try:
+            propio.generar(modelo, texto, buscar=buscar, como_json=not buscar)
+            return f"{'con' if buscar else 'sin'} búsqueda, {modelo}: bien, {time.time() - inicio:.0f} s"
+        except RuntimeError as e:
+            return f"{'con' if buscar else 'sin'} búsqueda, {modelo}: {e}, {time.time() - inicio:.0f} s"
+
+    for buscar in (False, True):
+        with ThreadPoolExecutor(6) as grupo:
+            for linea in grupo.map(probar, [(m, buscar) for m in modelos]):
+                aviso(linea)
     return 0
 
 
