@@ -1,0 +1,217 @@
+"""Pruebas sin internet: Metaculus y Gemini simulados. Se corren con: pytest pruebas"""
+
+import json
+import math
+import os
+import random
+import re
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import bot  # noqa: E402
+
+
+def pregunta(tipo="numeric", n=200, abajo=False, arriba=False, lo=0.0, hi=100.0, cero=None, **k):
+    return {"id": 1, "post_id": 10, "tipo": tipo, "titulo": "t", "descripcion": "", "criterios": "", "letra_chica": "",
+            "unidad": "", "opciones": [], "min": lo, "max": hi, "cero": cero, "min_nominal": None, "max_nominal": None,
+            "puntos": n + 1, "abajo_abierto": abajo, "arriba_abierto": arriba, "cierra": "", "resuelve": "2027-01-15T00:00:00Z",
+            "ya_contestada": False, **k}
+
+
+def revisar_cdf(q, c):
+    n = q["puntos"]
+    pasos = [b - a for a, b in zip(c, c[1:])]
+    assert len(c) == n
+    assert min(pasos) >= 0.01 / (n - 1) - 1e-8, min(pasos)
+    assert max(pasos) <= 0.2 * 200 / (n - 1) + 1e-8, max(pasos)
+    assert c[0] >= 0.001 - 1e-9 if q["abajo_abierto"] else c[0] == 0.0
+    assert c[-1] <= 0.999 + 1e-9 if q["arriba_abierto"] else c[-1] == 1.0
+
+
+def al_azar(rng, lo, hi, cero):
+    centro = rng.uniform(lo - 0.3 * (hi - lo), hi + 0.3 * (hi - lo))
+    escala = (hi - lo) * 10 ** rng.uniform(-4, 0.3)
+    xs = sorted(centro + escala * rng.gauss(0, 1) for _ in bot.PERCENTILES)
+    if cero is not None:
+        xs = sorted(max(x, float(cero) + (lo - float(cero)) * 0.5) for x in xs)
+    return {p: x + i * 1e-9 for i, (p, x) in enumerate(zip(bot.PERCENTILES, xs))}
+
+
+def test_curvas_validas_en_miles_de_casos():
+    rng = random.Random(7)
+    for _ in range(4000):
+        n = rng.choice([200, 200, 200, 3, 7, 12, 30, 41, 90])
+        cero = rng.choice([None, None, 0.0])
+        lo, hi = (rng.uniform(1, 50), rng.uniform(200, 9000)) if cero is not None else (rng.uniform(-50, 50), rng.uniform(60, 9000))
+        q = pregunta(n=n, abajo=rng.random() < 0.5, arriba=rng.random() < 0.5, lo=lo, hi=hi, cero=cero)
+        votos = [{"q": al_azar(rng, lo, hi, cero)} for _ in range(rng.choice([1, 2, 3]))]
+        revisar_cdf(q, bot.combinar(q, votos)["continuous_cdf"])
+
+
+def test_acepta_el_validador_oficial():
+    oficial = pytest.importorskip("forecasting_tools.data_models.numeric_report")
+    rng = random.Random(3)
+    for _ in range(300):
+        q = pregunta(abajo=rng.random() < 0.5, arriba=rng.random() < 0.5, lo=0, hi=500)
+        c = bot.combinar(q, [{"q": al_azar(rng, 0, 500, None)}])["continuous_cdf"]
+        puntos = [oficial.Percentile(percentile=y, value=500 * i / 200) for i, y in enumerate(c)]
+        oficial.NumericDistribution(declared_percentiles=puntos, open_upper_bound=q["arriba_abierto"],
+                                    open_lower_bound=q["abajo_abierto"], upper_bound=500, lower_bound=0,
+                                    zero_point=None, cdf_size=201)
+
+
+def test_la_mediana_queda_donde_debe():
+    q = pregunta(lo=0, hi=100)
+    c = bot.combinar(q, [{"q": dict(zip(bot.PERCENTILES, [20, 25, 32, 40, 48, 55, 60]))}])["continuous_cdf"]
+    assert abs(c[80] - 0.5) < 0.02 and abs(c[40] - 0.05) < 0.02 and abs(c[120] - 0.95) < 0.02
+
+
+def test_escala_logaritmica_ida_y_vuelta():
+    q = pregunta(lo=1, hi=1000, cero=0)
+    assert abs(bot.lugar(q, 1)) < 1e-9 and abs(bot.lugar(q, 1000) - 1) < 1e-9
+    assert abs(bot.lugar(q, math.sqrt(1000)) - 0.5) < 1e-6
+
+
+def test_binaria_y_opciones():
+    q = pregunta("binary")
+    assert bot.combinar(q, [{"p": 0.5}, {"p": 0.5}])["probability_yes"] == 0.5
+    assert bot.combinar(q, [{"p": 0.99}])["probability_yes"] == 0.975
+    assert bot.combinar(q, [{"p": 0.99}, {"p": 0.98}])["probability_yes"] > 0.975
+    q = pregunta("multiple_choice", opciones=["A", "B", "C"])
+    r = bot.combinar(q, [{"v": [1, 0, 0]}, {"v": [0.8, 0.2, 0]}])["probability_yes_per_category"]
+    assert abs(sum(r.values()) - 1) < 1e-6 and min(r.values()) >= 0.009 and list(r) == ["A", "B", "C"]
+
+
+def test_rechaza_respuestas_malas():
+    with pytest.raises(ValueError):
+        bot.validar(pregunta("binary"), {"probability": 40})
+    with pytest.raises(ValueError):
+        bot.validar(pregunta(), {"percentiles": {"5": 9, "10": 8, "25": 7, "50": 6, "75": 5}})
+    with pytest.raises(ValueError):
+        bot.validar(pregunta("multiple_choice", opciones=["Sí", "No"]), {"probabilities": {"Otra": 1}})
+
+
+def test_modelo_de_precios():
+    rng, serie = random.Random(1), [100.0]
+    for _ in range(259):
+        serie.append(serie[-1] * math.exp(rng.gauss(0, 0.02)))
+    p = bot.percentiles_de_precio(serie, 4)
+    assert p[0.5] == serie[-1] and 0.85 < p[0.05] / serie[-1] < 0.97 and 1.03 < p[0.95] / serie[-1] < 1.18
+
+
+# ------------------------------------------------------------ recorrido completo
+
+class Resp:
+    def __init__(self, datos=None, codigo=200, texto=None, tipo="application/json"):
+        self.status_code, self._d, self.ok = codigo, datos, codigo < 400
+        self.text = texto if texto is not None else json.dumps(datos)
+        self.content, self.headers = self.text.encode(), {"Content-Type": tipo}
+
+    def json(self):
+        return self._d
+
+
+def cruda(i, tipo, **k):
+    base = {"id": i, "type": tipo, "status": "open", "title": f"Pregunta {i}", "description": "Contexto", "fine_print": "",
+            "resolution_criteria": "Según https://ejemplo.org/datos", "scheduled_close_time": "2026-12-28T20:00:00Z",
+            "scheduled_resolve_time": "2027-01-10T00:00:00Z", "my_forecasts": {"history": [], "latest": None}, "options": None,
+            "scaling": {"range_min": None, "range_max": None, "zero_point": None, "inbound_outcome_count": None}}
+    return {**base, **k}
+
+
+@pytest.fixture
+def mundo(monkeypatch):
+    esc = {"range_min": 0, "range_max": 100, "zero_point": None, "inbound_outcome_count": 200}
+    posts = [
+        {"id": 101, "title": "a", "question": cruda(1, "binary")},
+        {"id": 102, "title": "b", "question": cruda(2, "multiple_choice", options=["Rojo", "Azul"])},
+        {"id": 103, "title": "c", "question": cruda(3, "numeric", scaling=esc, open_upper_bound=True, open_lower_bound=False,
+                                                     title="What will be the closing price of Acme (NASDAQ: ACME) stock?")},
+        {"id": 104, "title": "d", "question": cruda(4, "discrete", scaling={**esc, "range_min": -0.5, "range_max": 10.5, "nominal_min": 0,
+                                                     "nominal_max": 10, "inbound_outcome_count": 11}, open_upper_bound=False, open_lower_bound=False)},
+        {"id": 105, "title": "e", "question": cruda(5, "date", scaling={**esc, "range_min": 1798761600, "range_max": 1801440000},
+                                                     open_upper_bound=True, open_lower_bound=False)},
+        {"id": 106, "title": "f", "question": cruda(6, "binary", my_forecasts={"latest": {"x": 1}, "history": [{"x": 1}]})},
+        {"id": 107, "title": "g", "group_of_questions": {"questions": [cruda(7, "binary"), cruda(8, "binary", status="closed")]}},
+        {"id": 108, "title": "h", "notebook": {}},
+    ]
+    estado = {"pronosticos": [], "comentarios": [], "modelos": [], "torneos": []}
+
+    def metaculus(self, metodo, url, timeout=None, **k):
+        if url.endswith("/posts/"):
+            estado["torneos"].append(k["params"]["tournaments"])
+            return Resp({"results": posts, "next": None})
+        if url.endswith("/questions/forecast/"):
+            estado["pronosticos"] += k["json"]
+            return Resp([], 201)
+        if url.endswith("/comments/create/"):
+            estado["comentarios"].append(k["json"])
+            return Resp({}, 201)
+        raise AssertionError(url)
+
+    def gemini_get(self, url, **k):
+        return Resp({"models": [{"name": f"models/{m}", "supportedGenerationMethods": ["generateContent"]} for m in
+                                ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite",
+                                 "gemini-2.5-flash-lite", "gemini-3.8-flash-image", "gemini-4-carbon"]]})
+
+    def gemini_post(self, url, json=None, timeout=None):
+        modelo, texto = re.search(r"models/([^:]+):", url).group(1), json["contents"][0]["parts"][0]["text"]
+        estado["modelos"].append(modelo)
+        if modelo == "gemini-3.6-flash":
+            return Resp({"error": "PerDay"}, 429)
+        if "tools" in json:
+            salida = "El último dato es 42 (2026-12-26). SECRETO"
+        elif '"probability":' in texto:
+            salida = '{"reasoning":"r","probability":0.7}'
+        elif '"probabilities":' in texto:
+            salida = '```json\n{"reasoning":"r","probabilities":{"Rojo":0.6,"Azul":0.4}}\n```'
+        elif "ISO dates" in texto:
+            salida = '{"reasoning":"r","percentiles":{"5":"2027-01-02","10":"2027-01-03","25":"2027-01-05","50":"2027-01-08","75":"2027-01-12","90":"2027-01-20","95":"2027-01-25"}}'
+        elif modelo == "gemini-4-hydrogen":
+            salida = "no pude"  # respuesta inservible: debe pasar a otro modelo
+        else:
+            salida = '{"reasoning":"r","percentiles":{"5":2,"10":3,"25":4,"50":5,"75":6,"90":7,"95":8}}'
+        return Resp({"candidates": [{"content": {"parts": [{"text": "pensando", "thought": True}, {"text": salida}]}}]})
+
+    def suelto(url, **k):
+        if "stooq" in url:
+            return Resp(texto="Date,Open,High,Low,Close,Volume\n" + "\n".join(f"2026-01-01,1,1,1,{50 + (i % 5)},1" for i in range(200)), tipo="text/csv")
+        if "news.google" in url:
+            return Resp(texto="<rss><channel><item><title>Titular</title><pubDate>Sat, 26 Dec 2026</pubDate></item></channel></rss>", tipo="text/xml")
+        return Resp(texto="<html><script>x()</script><b>Dato: 42</b></html>", tipo="text/html")
+
+    monkeypatch.setattr(bot.requests.Session, "request", metaculus)
+    monkeypatch.setattr(bot.requests.Session, "get", gemini_get)
+    monkeypatch.setattr(bot.requests.Session, "post", gemini_post)
+    monkeypatch.setattr(bot.requests, "get", suelto)
+    monkeypatch.setattr(bot.time, "sleep", lambda s: None)
+    monkeypatch.setenv("METACULUS_TOKEN", "x")
+    monkeypatch.setenv("GEMINI_API_KEY", "y")
+    monkeypatch.setattr(bot, "TORNEOS", ["minibench"])
+    return estado
+
+
+def test_recorrido_completo(mundo, capsys):
+    assert bot.main() == 0
+    por_id = {p["question"]: p for p in mundo["pronosticos"]}
+    assert sorted(por_id) == [1, 2, 3, 4, 5, 7] and len(mundo["pronosticos"]) == 6
+    assert por_id[1]["probability_yes"] == 0.7
+    assert abs(sum(por_id[2]["probability_yes_per_category"].values()) - 1) < 1e-6
+    assert len(por_id[3]["continuous_cdf"]) == 201 and len(por_id[4]["continuous_cdf"]) == 12
+    revisar_cdf(pregunta(arriba=True), por_id[3]["continuous_cdf"])
+    revisar_cdf(pregunta(n=11), por_id[4]["continuous_cdf"])
+    revisar_cdf(pregunta(arriba=True), por_id[5]["continuous_cdf"])
+    # el precio simulado ronda 50-54: el modelo de precios debe dominar sobre el "5" de los modelos de lenguaje
+    assert por_id[3]["continuous_cdf"][90] < 0.5 < por_id[3]["continuous_cdf"][125]
+    assert len(mundo["comentarios"]) == 6 and all(c["is_private"] for c in mundo["comentarios"])
+    assert "gemini-3.8-flash-image" not in mundo["modelos"] and mundo["modelos"].count("gemini-3.6-flash") == 1
+    pantalla = capsys.readouterr().out
+    assert "0.7" not in pantalla and "SECRETO" not in pantalla
+
+
+def test_sin_llaves_avisa(monkeypatch, capsys):
+    monkeypatch.delenv("METACULUS_TOKEN", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    assert bot.main() == 1 and "Faltan secretos" in capsys.readouterr().out
