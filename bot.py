@@ -862,6 +862,9 @@ def diagnostico() -> int:
     with ThreadPoolExecutor(20) as grupo:
         for linea in grupo.map(probar, casos):
             aviso(linea)
+    aviso("condiciones: " + re.sub(r"\s+", " ", " ".join(re.findall(r"<(?:copyright|webMaster|description)>(.{1,700}?)</", bajar("https://news.google.com/rss/search?q=economy&hl=en-US&gl=US&ceid=US:en")[0], re.S)[:2])))
+    r = requests.get("https://en.wikipedia.org/w/api.php?action=parse&prop=text&format=json&page=Portal:Current_events/2026_December_26", headers=UA, timeout=20)
+    aviso(f"sucesos: {r.status_code} {limpiar_html(r.json()['parse']['text']['*'])[:300]}")
     return 0
 
 
