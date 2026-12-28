@@ -54,6 +54,10 @@ SEG_INVESTIGAR = 200
 SEG_VOTAR = 230
 SEG_PREGUNTA = 480
 
+# Las reglas prohíben ajustar el bot para una pregunta que ya está abierta. Estas se vieron abiertas
+# mientras se cambiaba el código, así que no se contestan.
+EXCLUIDAS = {47587}   # subasta del Tesoro a 4 semanas, MiniBench del 28 de diciembre de 2026
+
 PERCENTILES = [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95]
 UA = {"User-Agent": "Mozilla/5.0 (compatible; metaculus-forecast-bot)"}
 
@@ -121,10 +125,13 @@ class Metaculus:
             if not datos.get("next") or not datos.get("results"):
                 break
             desde += 100
-        return [q for q in salida if not q["ya_contestada"]]
+        return [q for q in salida if not q["ya_contestada"] and q["id"] not in EXCLUIDAS]
 
     def pronosticar(self, pregunta_id: int, carga: dict) -> None:
         self._pedir("POST", "/questions/forecast/", json=[{"question": pregunta_id, "source": "api", **carga}])
+
+    def retirar(self, preguntas: list[int]) -> None:
+        self._pedir("POST", "/questions/withdraw/", json=[{"question": p} for p in preguntas])
 
     def comentar(self, post_id: int, texto: str) -> None:
         self._pedir("POST", "/comments/create/", json={
@@ -775,6 +782,11 @@ def main() -> int:
         aviso("Faltan secretos en GitHub: " + ", ".join(faltan))
         return 1
     inicio, m = time.time(), Metaculus(token)
+    retirar = [int(x) for x in re.findall(r"\d+", os.getenv("RETIRAR") or "")]
+    if retirar:
+        m.retirar(retirar)
+        aviso(f"Pronósticos retirados: {', '.join(map(str, retirar))}")
+        return 0
     pendientes, vistos = [], set()
     for torneo in TORNEOS:
         try:

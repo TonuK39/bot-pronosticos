@@ -146,7 +146,7 @@ def mundo(monkeypatch):
         {"id": 107, "title": "g", "group_of_questions": {"questions": [cruda(7, "binary"), cruda(8, "binary", status="closed")]}},
         {"id": 108, "title": "h", "notebook": {}},
     ]
-    estado = {"pronosticos": [], "comentarios": [], "modelos": [], "torneos": [], "paginas": []}
+    estado = {"pronosticos": [], "retirados": [], "comentarios": [], "modelos": [], "torneos": [], "paginas": []}
 
     def metaculus(self, metodo, url, timeout=None, **k):
         if url.endswith("/posts/"):
@@ -154,6 +154,9 @@ def mundo(monkeypatch):
             return Resp({"results": posts, "next": None})
         if url.endswith("/questions/forecast/"):
             estado["pronosticos"] += k["json"]
+            return Resp([], 201)
+        if url.endswith("/questions/withdraw/"):
+            estado["retirados"] += k["json"]
             return Resp([], 201)
         if url.endswith("/comments/create/"):
             estado["comentarios"].append(k["json"])
@@ -319,6 +322,15 @@ def test_diagnostico(mundo, monkeypatch, capsys):
     pantalla = capsys.readouterr().out
     assert "voto gemini-3.8-flash: bien" in pantalla and "voto gemini-3.6-flash: cuota agotada" in pantalla
     assert "FRED: bien (300)" in pantalla and "acciones: bien (200)" in pantalla and "SECRETO" not in pantalla
+
+
+def test_retirar_y_excluir(mundo, monkeypatch):
+    monkeypatch.setenv("RETIRAR", "12, 34")
+    assert bot.main() == 0
+    assert mundo["retirados"] == [{"question": 12}, {"question": 34}] and mundo["pronosticos"] == []
+    monkeypatch.setenv("RETIRAR", "")
+    monkeypatch.setattr(bot, "EXCLUIDAS", {1, 2})
+    assert bot.main() == 0 and sorted(p["question"] for p in mundo["pronosticos"]) == [3, 4, 5, 7]
 
 
 def test_mostrar_solo_en_practica(mundo, monkeypatch, capsys):

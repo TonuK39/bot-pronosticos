@@ -12,6 +12,9 @@ on:
       maximo:
         description: "Cuántas preguntas como máximo"
         default: "10"
+      retirar:
+        description: "Retirar el pronóstico de estas preguntas (números separados por comas) en vez de contestar"
+        default: ""
       mostrar:
         description: "Mostrar los pronósticos (solo en bot-testing-area)"
         type: boolean
@@ -48,6 +51,7 @@ jobs:
           TORNEOS: ${{ github.event.inputs.torneos || vars.TORNEOS }}
           MAX_PREGUNTAS: ${{ inputs.maximo || '10' }}
           MOSTRAR: ${{ inputs.mostrar || 'false' }}
+          RETIRAR: ${{ inputs.retirar }}
       - name: Dejar señal de vida una vez por semana
         # GitHub apaga las tareas programadas de un repositorio sin cambios en 60 días.
         if: github.event_name == 'schedule'
