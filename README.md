@@ -8,7 +8,8 @@ Contesta solo las preguntas de los torneos para bots de [Metaculus](https://www.
 2. Un modelo ligero decide qué buscar. Luego consulta al mismo tiempo:
    - búsqueda web con Gemma (si el modelo contesta sin fuentes, no se usa);
    - series oficiales de FRED y subastas del Tesoro de EE. UU., con cuánto suelen moverse en el plazo que falta;
-   - titulares recientes, la página que cita la pregunta y Wikipedia.
+   - noticias (GDELT y el portal de sucesos de Wikipedia), la página que cita la pregunta y Wikipedia.
+   Si la búsqueda web está saturada y queda tiempo, espera a la siguiente vuelta.
 3. Pide un pronóstico a varios modelos de Gemini a la vez y los combina.
 4. Envía un solo pronóstico por pregunta, con su comentario privado. Nadie interviene.
 

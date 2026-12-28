@@ -22,7 +22,6 @@ import signal
 import sys
 import time
 import urllib.parse
-import xml.etree.ElementTree as ET
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -53,6 +52,7 @@ SEG_LLAMADA = 90
 SEG_INVESTIGAR = 200
 SEG_VOTAR = 230
 SEG_PREGUNTA = 480
+MIN_ESPERAR = 100     # con más minutos que estos para el cierre y sin búsqueda web, se espera a la siguiente vuelta
 
 # Las reglas prohíben ajustar el bot para una pregunta que ya está abierta. Estas se vieron abiertas
 # mientras se cambiaba el código, así que no se contestan.
@@ -68,6 +68,10 @@ def aviso(texto: str) -> None:
 
 class Inservible(ValueError):
     """Un modelo contestó algo que no se puede usar. El mensaje nunca lleva cifras del pronóstico."""
+
+
+class Pospuesta(Exception):
+    """Todavía no hay búsqueda web y queda tiempo: se intenta en la siguiente vuelta."""
 
 
 class Demora(BaseException):
@@ -311,15 +315,36 @@ def bajar(url: str, segundos: float = 20, tope: int = 1_500_000, espera: float =
         return b"".join(trozos).decode(r.encoding or "utf-8", "replace"), tipo
 
 
-def noticias(consulta: str, cuantas: int = 12) -> str:
-    url = "https://news.google.com/rss/search?" + urllib.parse.urlencode(
-        {"q": consulta[:180], "hl": "en-US", "gl": "US", "ceid": "US:en"})
-    try:
-        raiz = ET.fromstring(bajar(url, tope=4_000_000)[0].encode())
-    except Exception:
-        return ""
-    return "\n".join(f"- {(i.findtext('pubDate') or '')[:16]} {i.findtext('title') or ''}"
-                     for i in list(raiz.iter("item"))[:cuantas])
+COMUNES = set("what will would when where which between before after than that this with from into over under more less least most "
+              "have been being does close open price value rate number percent question report reported according data date "
+              "january february march april june july august september october november december 2025 2026 2027 2028 week month year".split())
+
+
+def palabras(texto: str) -> set[str]:
+    return {w.lower() for w in re.findall(r"[A-Za-z][A-Za-z\-]{3,}|[A-Z]{2,}|\d{4}", texto)} - COMUNES
+
+
+def sucesos(textos: list[str], dias: int = 12, cuantos: int = 14) -> str:
+    """Noticias recientes del portal de sucesos de Wikipedia que comparten al menos dos palabras con la pregunta."""
+    hoy, clave = datetime.now(timezone.utc), palabras(" ".join(textos))
+    paginas = [f"Portal:Current events/{d:%Y %B} {d.day}" for d in (hoy - timedelta(days=i) for i in range(dias))]
+    url = "https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode({
+        "action": "query", "prop": "revisions", "rvprop": "content", "rvslots": "main", "format": "json", "formatversion": 2, "titles": "|".join(paginas)})
+    hallados = []
+    for pagina in json.loads(bajar(url)[0])["query"]["pages"]:
+        dia = pagina["title"].split("/")[-1]
+        texto = ((pagina.get("revisions") or [{}])[0].get("slots") or {}).get("main", {}).get("content", "")
+        for linea in texto.splitlines():
+            if not linea.startswith("*"):
+                continue
+            linea = re.sub(r"\[\[(?:[^|\]]*\|)?([^\]]*)\]\]", r"\1", linea)       # [[Página|texto]] -> texto
+            linea = re.sub(r"\[https?://\S+\s*([^\]]*)\]", r"\1", linea)          # [https://... (Medio)] -> (Medio)
+            linea = re.sub(r"'{2,}", "", linea).strip("* ")
+            comunes = len(clave & palabras(linea))
+            if comunes >= 2 and len(linea) > 40:
+                hallados.append((comunes, f"- {dia}: {linea[:400]}"))
+    hallados.sort(key=lambda x: -x[0])
+    return "\n".join(l for _, l in hallados[:cuantos])
 
 
 def articulos(consultas: list[str], cuantos: int = 4) -> str:
@@ -487,7 +512,8 @@ def buscar_en_web(g: Gemini, q: dict, enfoque: str, turno: int) -> str:
     return ""
 
 
-def investigar(g: Gemini, q: dict) -> str:
+def investigar(g: Gemini, q: dict) -> tuple[str, bool]:
+    """Devuelve lo hallado y si hubo búsqueda web."""
     inicio = time.time()
     g.tope = inicio + SEG_INVESTIGAR
     plan, resuelve = planear(g, q), fecha(q["resuelve"])
@@ -502,7 +528,7 @@ def investigar(g: Gemini, q: dict) -> str:
     tareas += [("subasta", serie_de, ("US Treasury auction high rate", subastas, c)) for c in plan.get("subasta", [])]
     tareas += [("fred", serie_de, ("FRED", fred, c)) for c in plan.get("fred", [])]
     tareas += [("artículos", articulos, (consultas or [titulo],))]
-    tareas += [("titulares", noticias, (c, 8)) for c in [titulo] + consultas]
+    tareas += [("sucesos", sucesos, ([titulo] + consultas,))]
     tareas += [("fuente", pagina_fuente, (q,))]
     tareas += [("wikipedia", wikipedia, (c,)) for c in plan.get("wikipedia", [])]
 
@@ -518,13 +544,11 @@ def investigar(g: Gemini, q: dict) -> str:
     partes = juntar("subasta", "fred") + juntar("web")
     partes += ["Text of the resolution source (may be partial):\n" + r for r in juntar("fuente")]
     partes += ["Recent news articles:\n" + r for r in juntar("artículos")]
-    lineas = list(dict.fromkeys(l for r in juntar("titulares") for l in r.splitlines()))
-    if lineas:
-        partes.append("Recent headlines:\n" + "\n".join(lineas[:24]))
+    partes += ["Recent world events (Wikipedia):\n" + r for r in juntar("sucesos")]
     partes += ["Background from Wikipedia:\n" + r for r in juntar("wikipedia")]
     cuenta = Counter(n for n, _ in hallado)
     aviso(f"  investigación: {', '.join(f'{n} {c}' for n, c in cuenta.items()) or 'nada'}, {time.time() - inicio:.0f} s")
-    return "\n\n---\n\n".join(partes)
+    return "\n\n---\n\n".join(partes), bool(cuenta["web"])
 
 
 # ---------------------------------------------------------------- Pronóstico
@@ -754,7 +778,10 @@ def votar(g: Gemini, q: dict, investigacion: str) -> list[dict]:
 
 
 def resolver(g: Gemini, q: dict) -> tuple[dict, str]:
-    investigacion = investigar(g, q)
+    investigacion, hubo_web = investigar(g, q)
+    cierre = fecha(q["cierra"])
+    if not hubo_web and cierre and TORNEOS != ["bot-testing-area"] and cierre - datetime.now(timezone.utc) > timedelta(minutes=MIN_ESPERAR):
+        raise Pospuesta
     votos = votar(g, q, investigacion)
     if not votos:
         raise RuntimeError("ningún modelo contestó")
@@ -811,6 +838,8 @@ def main() -> int:
             except RuntimeError as e:
                 aviso(f"Pregunta {q['id']}: pronóstico enviado, falló el comentario ({e})")
             aviso(f"Pregunta {q['id']} ({q['tipo']}): enviada")
+        except Pospuesta:
+            aviso(f"Pregunta {q['id']} ({q['tipo']}): sin búsqueda web por ahora; queda para la siguiente vuelta")
         except (Exception, Demora) as e:  # una pregunta mala no debe frenar a las demás
             fallas += 1
             aviso(f"Pregunta {q['id']} ({q['tipo']}): no se envió ({type(e).__name__}: {e})")
@@ -849,7 +878,7 @@ def diagnostico() -> int:
         casos += [("voto " + m, modelo, (m, False)) for m in g.elegir(MODELOS_PRONOSTICO, 20)]
     casos += [("FRED", lambda c: len(fred(c)), "DGS10"), ("subastas del Tesoro", lambda c: len(subastas(c)), "4-Week"),
               ("notas del Tesoro", lambda c: len(subastas(c)), "10-Year"), ("artículos", lambda c: len(articulos(c)), ["Federal Reserve interest rates decision", "Treasury bill auction results"]),
-              ("titulares", lambda c: len(noticias(c).splitlines()), "Treasury bill auction"), ("Wikipedia", lambda c: len(wikipedia(c)), "United States Treasury security")]
+              ("sucesos", lambda c: len(sucesos(c).splitlines()), ["Trump tariffs Supreme Court election president"]), ("Wikipedia", lambda c: len(wikipedia(c)), "United States Treasury security")]
 
     def probar(caso):
         inicio = time.time()
@@ -862,9 +891,6 @@ def diagnostico() -> int:
     with ThreadPoolExecutor(20) as grupo:
         for linea in grupo.map(probar, casos):
             aviso(linea)
-    aviso("condiciones: " + re.sub(r"\s+", " ", " ".join(re.findall(r"<(?:copyright|webMaster|description)>(.{1,700}?)</", bajar("https://news.google.com/rss/search?q=economy&hl=en-US&gl=US&ceid=US:en")[0], re.S)[:2])))
-    r = requests.get("https://en.wikipedia.org/w/api.php?action=parse&prop=text&format=json&page=Portal:Current_events/2026_December_26", headers=UA, timeout=20)
-    aviso(f"sucesos: {r.status_code} {limpiar_html(r.json()['parse']['text']['*'])[:300]}")
     return 0
 
 

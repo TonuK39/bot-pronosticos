@@ -116,7 +116,7 @@ class Resp:
 
 def cruda(i, tipo, **k):
     base = {"id": i, "type": tipo, "status": "open", "title": f"Pregunta {i}", "description": "Contexto", "fine_print": "",
-            "resolution_criteria": "Según https://ejemplo.org/datos", "scheduled_close_time": "2026-12-28T20:00:00Z",
+            "resolution_criteria": "Según https://ejemplo.org/datos", "scheduled_close_time": (bot.datetime.now(bot.timezone.utc) + bot.timedelta(minutes=90)).isoformat(),
             "scheduled_resolve_time": "2027-01-10T00:00:00Z", "my_forecasts": {"history": [], "latest": None}, "options": None,
             "scaling": {"range_min": None, "range_max": None, "zero_point": None, "inbound_outcome_count": None}}
     return {**base, **k}
@@ -190,12 +190,16 @@ def mundo(monkeypatch):
             return Resp({"articles": [{"url": f"https://medio{i % 3}.org/n{i}", "domain": f"medio{i % 3}.org", "title": f"Nota {i}", "seendate": "20261226T000000Z"} for i in range(6)]})
         if "//medio" in url:
             return Resp(texto="<nav>Menú</nav>" + "<p>" + "La nota completa trae el dato que hacía falta. " * 10 + "</p><p>corto</p>", tipo="text/html")
-        if "news.google" in url:
-            return Resp(texto="<rss><channel><item><title>Titular</title><pubDate>Sat, 26 Dec 2026</pubDate></item></channel></rss>", tipo="text/xml")
         if "fred.stlouisfed" in url:
             return Resp(texto="observation_date,DGS10\n" + "\n".join(f"{bot.datetime(2026, 1, 1) + bot.timedelta(days=i):%Y-%m-%d},{4 + (i % 7) / 100}" for i in range(300)) + "\n2026-12-25,.\n", tipo="application/csv")
         if "fiscaldata" in url:
             return Resp({"data": [{"auction_date": "2026-12-23", "high_discnt_rate": "3.6"}, {"auction_date": "2026-12-30", "high_discnt_rate": "null"}]})
+        if "Current" in url:
+            return Resp({"query": {"pages": [
+                {"title": "Portal:Current events/2026 December 26", "revisions": [{"slots": {"main": {"content":
+                    "*[[Acme|Acme Corp]] stock rises after '''record''' results, the largest in years. [https://x.org/a (X)]\n"
+                    "*Otra cosa sin relación con el tema de hoy.\nAcme stock sin viñeta"}}}]},
+                {"title": "Portal:Current events/2026 December 25", "missing": True}]}})
         if "wikipedia" in url:
             return Resp({"query": {"pages": {"1": {"extract": "Acme es una empresa."}}}})
         return Resp(texto="<html><script>x()</script><b>Dato: 42</b></html>", tipo="text/html")
@@ -286,6 +290,27 @@ def test_paginas_mal_cerradas_no_atoran():
     bot.limpiar_html("<script>a</script>" * 60_000)
     bot.limpiar_html("<" * 1_000_000)
     assert bot.time.time() - inicio < 5
+
+
+def test_sucesos_relacionados(mundo):
+    t = bot.sucesos(["What will be the closing price of Acme stock?"])
+    assert t == "- 2026 December 26: Acme Corp stock rises after record results, the largest in years. (X)"
+    assert bot.sucesos(["Nada que ver"]) == ""
+
+
+def test_espera_si_no_hay_busqueda_y_queda_tiempo(mundo, monkeypatch, capsys):
+    normal, original = bot.requests.Session.post, bot.preguntas_de
+
+    def sin_busqueda(self, url, json=None, timeout=None):
+        return Resp({"error": {}}, 503) if "tools" in json else normal(self, url, json=json, timeout=timeout)
+
+    monkeypatch.setattr(bot.requests.Session, "post", sin_busqueda)
+    for minutos, enviadas in ((170, 0), (60, 6)):
+        cierre = (bot.datetime.now(bot.timezone.utc) + bot.timedelta(minutes=minutos)).isoformat()
+        monkeypatch.setattr(bot, "preguntas_de", lambda post: [{**q, "cierra": cierre} for q in original(post)])
+        mundo["pronosticos"].clear()
+        assert bot.main() == 0 and len(mundo["pronosticos"]) == enviadas
+    assert "queda para la siguiente vuelta" in capsys.readouterr().out
 
 
 def test_articulos_uno_por_medio(mundo):
